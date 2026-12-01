@@ -109,9 +109,9 @@ services:
       # container even while the data plane can see it. rshared so pool mounts
       # created by privd appear here as well (see the onyx-privd comment).
       - /mnt/onyx:/mnt/onyx:rshared
-      # This product's Vault token, read-only. Cerulean's Vault bootstrap mints
-      # it (VAULT_PRODUCT_TOKENS=onyx there) and renews it in place; the stack
-      # only ever reads it. See data/vault/token/ (gitignored).
+      # This product's Vault token, read-only. ONYX refreshes it from its own
+      # AppRole (vault-approle-token@onyx.timer) and the stack only ever reads
+      # it. See data/vault/token/ (gitignored).
       - ${ONYX_VAULT_TOKEN_DIR:-./data/vault/token}:/vault/token:ro
     # Vault is published on the host, not on this compose network, so the
     # containers reach it through the bridge gateway alias.
