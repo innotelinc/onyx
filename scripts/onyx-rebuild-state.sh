@@ -10,8 +10,8 @@
 #                                onyx-platform_onyx-objectstore-state (live
 #                                buckets) and the platform sqlite state
 # The saved LXC devices/config only keep the external mounts; they do not
-# restore this state. Run this helper on the LXC host, from a checkout of this
-# repository, before and after the rebuild.
+# restore this state. Run this helper on the LXC host, before and after the
+# rebuild.
 #
 # Usage:
 #   scripts/onyx-rebuild-state.sh save    <backup-dir> [container]
@@ -23,8 +23,9 @@
 # secrets and data, so the script creates it with mode 0700 and its files with
 # mode 0600. `save` stops both ONYX compose stacks first so the volume copy is
 # consistent and leaves them stopped. `restore` verifies checksums, stops
-# Docker, replaces .env, /opt/onyx/data and /var/lib/docker/volumes, restarts
-# Docker, and leaves the compose stacks stopped for setup.sh to start.
+# Docker, stages and validates .env, /opt/onyx/data and /var/lib/docker/volumes
+# before swapping them in, restarts Docker, and leaves the compose stacks
+# stopped for setup.sh to start.
 set -euo pipefail
 
 usage() {

@@ -217,40 +217,66 @@ another Innotel stack already owns these services.
 platform SQLite state. The saved LXC config and its disk devices stay in place,
 but they do not restore that state.
 
-`scripts/onyx-rebuild-state.sh` saves and restores those three pieces. Run it on
-the LXC host from a checkout of this repository, with the backup directory on
-host storage outside the container root filesystem:
+`scripts/onyx-rebuild-state.sh` saves and restores those three pieces. The
+runbook below runs on the LXC host, copies the helper from the running
+container, saves the fresh-rootfs network/Docker files and the LXC config in
+`$BACKUP`, and keeps the backup outside the container root filesystem:
 
 ```bash
-# 1. On the LXC host: stop both ONYX compose stacks and save state.
+# 1. On the LXC host: copy the helper and fresh-rootfs files, then save state.
 BACKUP="/root/onyx-rebuild-state-$(date -u +%Y%m%dT%H%M%SZ)"
-sudo scripts/onyx-rebuild-state.sh save "$BACKUP" onyx
+sudo install -d -m 0700 "$BACKUP" "$BACKUP/prep"
+sudo lxc file pull onyx/opt/onyx/scripts/onyx-rebuild-state.sh /root/onyx-rebuild-state.sh
+sudo chmod 0700 /root/onyx-rebuild-state.sh
+sudo lxc config show onyx | sudo tee "$BACKUP/onyx-lxc-config.yaml" >/dev/null
+sudo lxc file pull onyx/etc/netplan/99-static.yaml "$BACKUP/prep/99-static.yaml"
+sudo lxc file pull onyx/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg "$BACKUP/prep/99-disable-network-config.cfg"
+sudo lxc file pull onyx/etc/apt/sources.list.d/docker.list "$BACKUP/prep/docker.list"
+sudo lxc file pull onyx/etc/apt/keyrings/docker.asc "$BACKUP/prep/docker.asc"
+sudo lxc file pull onyx/etc/apt/sources.list.d/ubuntu.sources "$BACKUP/prep/ubuntu.sources"
+sudo chmod 0600 "$BACKUP/onyx-lxc-config.yaml" \
+  "$BACKUP/prep/99-static.yaml" \
+  "$BACKUP/prep/99-disable-network-config.cfg" \
+  "$BACKUP/prep/docker.list" \
+  "$BACKUP/prep/docker.asc" \
+  "$BACKUP/prep/ubuntu.sources"
+sudo /root/onyx-rebuild-state.sh save "$BACKUP/state" onyx
 
-# 2. Save the instance config (disk devices/mounts), stop the container, then
-#    rebuild the rootfs.
-sudo lxc config show onyx > /root/onyx-config.yaml
+# 2. Stop the container and rebuild the rootfs. The helper leaves the ONYX
+#    compose stacks stopped; the saved server config and disk devices stay.
 sudo lxc stop onyx
 sudo lxc rebuild u2404 onyx
 
 # 3. Start the fresh container.
 sudo lxc start onyx
 
-# 4. Prepare the fresh rootfs inside the container: restore its static network
-#    files (for example /etc/netplan/99-static.yaml and
-#    /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg) and apply them with
-#    `netplan apply`, add Docker's apt repository, install Docker CE and the
-#    Compose plugin, and clone this repository to /opt/onyx. Confirm
-#    `docker version` and `git -C /opt/onyx log -1` work. Then restore the
-#    saved state from the host.
-sudo scripts/onyx-rebuild-state.sh restore "$BACKUP" onyx
+# 4. Prepare the fresh rootfs from the files saved in step 1.
+sudo lxc exec onyx -- mkdir -p /etc/apt/keyrings
+sudo lxc file push --mode=0600 "$BACKUP/prep/99-static.yaml" onyx/etc/netplan/99-static.yaml
+sudo lxc file push --mode=0644 "$BACKUP/prep/99-disable-network-config.cfg" onyx/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+sudo lxc file push --mode=0644 "$BACKUP/prep/docker.list" onyx/etc/apt/sources.list.d/docker.list
+sudo lxc file push --mode=0644 "$BACKUP/prep/docker.asc" onyx/etc/apt/keyrings/docker.asc
+sudo lxc file push --mode=0644 "$BACKUP/prep/ubuntu.sources" onyx/etc/apt/sources.list.d/ubuntu.sources
+sudo lxc exec onyx -- bash -lc 'netplan apply || true'
+sudo lxc exec onyx -- bash -lc 'ip -4 -o addr show scope global; ip route'
+sudo lxc exec onyx -- bash -lc 'export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin'
+sudo lxc exec onyx -- git clone https://github.com/innotelinc/onyx.git /opt/onyx
+sudo lxc exec onyx -- bash -lc 'docker version && docker compose version && git -C /opt/onyx log -1'
 
-# 5. Start the restored stack (the helper leaves compose stopped).
+# 5. Restore the saved application state from the host.
+sudo /root/onyx-rebuild-state.sh restore "$BACKUP/state" onyx
+
+# 6. Start the restored stack (the helper leaves compose stopped).
 sudo lxc exec onyx -- bash -lc 'cd /opt/onyx && ./setup.sh --no-build --skip-auth'
 
-# 6. Verify, then remove the host backup (it contains secrets and data).
-sudo scripts/onyx-rebuild-state.sh verify "$BACKUP" onyx
-sudo rm -rf "$BACKUP"
+# 7. Verify, then remove the backup, saved config, prep files and helper.
+sudo /root/onyx-rebuild-state.sh verify "$BACKUP/state" onyx
+sudo rm -rf "$BACKUP" /root/onyx-rebuild-state.sh
 ```
+
+On a fresh Ubuntu 24.04 rootfs, `netplan apply` can print a `udevadm` warning
+after applying the static address; step 4 shows the address and route, and
+`apt-get update` fails if networking is not up.
 
 `save` stops `compose.signara-backup.yml` (when present) and the main compose
 stack so the Docker named volumes are copied consistently, then leaves them
@@ -262,9 +288,9 @@ before replacing the live paths, rolls back on a rename failure, restarts
 Docker, and checks that `.env` matches the backup, `/opt/onyx/data` exists and
 the restored volume names match the backup. It does not start the compose
 stacks. The backup directory is created mode `0700` with mode `0600` files. Keep
-it on the host until the rebuild and verification complete. This helper saves
-application state only; reapply host/network configuration and install Docker in
-the fresh rootfs before running `restore`.
+it on the host until the rebuild and verification complete. The helper saves
+application state only; the runbook saves and reapplies the fresh-rootfs files
+under `$BACKUP/prep` before `restore`.
 
 ## Building and running (dev, native)
 
