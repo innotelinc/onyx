@@ -154,6 +154,49 @@ else
   echo "         If pools are created but Files stays empty: sudo mount --make-shared ${STORAGE_ROOT}" >&2
 fi
 
+# --- 2c. Signara backup mirror (optional) --------------------------------------
+# A second onyx-objectstore on :2091 gives Signara an off-host backup mirror,
+# separate from the main object store on :2090. Its definition lives in this
+# checkout; its data and credentials must sit on a dedicated persistent mount
+# outside the container root filesystem and the ONYX storage root, so an ONYX
+# rebuild does not delete the mirror and the main ONYX containers cannot read it.
+# auto (default) starts it when SIGNARA_BACKUP_ENV_FILE exists; 1 requires it;
+# 0 disables it. Validate before starting the main stack so a missing config
+# fails fast instead of leaving a half-started host.
+SIGNARA_BACKUP_STORE="${SIGNARA_BACKUP_STORE:-auto}"
+SIGNARA_BACKUP_DATA_DIR="${SIGNARA_BACKUP_DATA_DIR:-/srv/signara-backup-store/data}"
+SIGNARA_BACKUP_ENV_FILE="${SIGNARA_BACKUP_ENV_FILE:-/srv/signara-backup-store/.env}"
+SIGNARA_BACKUP_PORT="${SIGNARA_BACKUP_PORT:-2091}"
+SIGNARA_BACKUP_COMPOSE="$ROOT/compose.signara-backup.yml"
+case "$SIGNARA_BACKUP_STORE" in
+  auto)
+    if [ -s "$SIGNARA_BACKUP_ENV_FILE" ]; then
+      SIGNARA_BACKUP_STORE=1
+    else
+      SIGNARA_BACKUP_STORE=0
+    fi
+    ;;
+  0|1) ;;
+  *)
+    echo "error: SIGNARA_BACKUP_STORE must be auto, 0 or 1 (got: $SIGNARA_BACKUP_STORE)" >&2
+    exit 1
+    ;;
+esac
+if [ "$SIGNARA_BACKUP_STORE" = "1" ]; then
+  [ -s "$SIGNARA_BACKUP_COMPOSE" ] || {
+    echo "error: SIGNARA_BACKUP_STORE is enabled but $SIGNARA_BACKUP_COMPOSE is missing" >&2
+    exit 1
+  }
+  [ -s "$SIGNARA_BACKUP_ENV_FILE" ] || {
+    echo "error: SIGNARA_BACKUP_STORE is enabled but $SIGNARA_BACKUP_ENV_FILE is missing" >&2
+    exit 1
+  }
+  mkdir -p "$SIGNARA_BACKUP_DATA_DIR"
+  if [ "$(id -u)" = "0" ]; then
+    chown -R 100:101 "$SIGNARA_BACKUP_DATA_DIR" 2>/dev/null || true
+  fi
+fi
+
 # --- 3. Bring the stack up -----------------------------------------------------
 # Compose profiles for local replacements of shared platform services.
 COMPOSE_PROFILE_ARGS=()
@@ -185,52 +228,37 @@ else
   docker compose "${COMPOSE_PROFILE_ARGS[@]}" up -d
 fi
 
-# --- 3b. Signara backup mirror --------------------------------------------------
-# A second onyx-objectstore on :2091 gives Signara an off-host backup mirror,
-# separate from the main object store on :2090. Its definition lives in this
-# checkout; its data and credentials live on the persistent data volume
-# (/mnt/onyx), not the container root filesystem, so an ONYX rebuild does not
-# delete the mirror. auto (default) starts it when SIGNARA_BACKUP_ENV_FILE
-# exists; 1 requires it; 0 disables it.
-SIGNARA_BACKUP_STORE="${SIGNARA_BACKUP_STORE:-auto}"
-SIGNARA_BACKUP_DATA_DIR="${SIGNARA_BACKUP_DATA_DIR:-/mnt/onyx/signara-backup-store}"
-SIGNARA_BACKUP_ENV_FILE="${SIGNARA_BACKUP_ENV_FILE:-/mnt/onyx/signara-backup-store.env}"
-SIGNARA_BACKUP_PORT="${SIGNARA_BACKUP_PORT:-2091}"
-SIGNARA_BACKUP_COMPOSE="$ROOT/compose.signara-backup.yml"
-case "$SIGNARA_BACKUP_STORE" in
-  auto)
-    if [ -s "$SIGNARA_BACKUP_ENV_FILE" ]; then
-      SIGNARA_BACKUP_STORE=1
-    else
-      SIGNARA_BACKUP_STORE=0
-    fi
-    ;;
-  0|1) ;;
-  *)
-    echo "error: SIGNARA_BACKUP_STORE must be auto, 0 or 1 (got: $SIGNARA_BACKUP_STORE)" >&2
-    exit 1
-    ;;
-esac
+# --- 3b. Signara backup mirror startup / shutdown -------------------------------
 if [ "$SIGNARA_BACKUP_STORE" = "1" ]; then
-  [ -s "$SIGNARA_BACKUP_COMPOSE" ] || {
-    echo "error: SIGNARA_BACKUP_STORE is enabled but $SIGNARA_BACKUP_COMPOSE is missing" >&2
-    exit 1
-  }
-  [ -s "$SIGNARA_BACKUP_ENV_FILE" ] || {
-    echo "error: SIGNARA_BACKUP_STORE is enabled but $SIGNARA_BACKUP_ENV_FILE is missing" >&2
-    exit 1
-  }
-  mkdir -p "$SIGNARA_BACKUP_DATA_DIR"
-  if [ "$(id -u)" = "0" ]; then
-    chown -R 100:101 "$SIGNARA_BACKUP_DATA_DIR" 2>/dev/null || true
-  fi
   log "starting the Signara backup mirror (signara-backup-store on :${SIGNARA_BACKUP_PORT})..."
   SIGNARA_BACKUP_DATA_DIR="$SIGNARA_BACKUP_DATA_DIR" \
   SIGNARA_BACKUP_ENV_FILE="$SIGNARA_BACKUP_ENV_FILE" \
   SIGNARA_BACKUP_PORT="$SIGNARA_BACKUP_PORT" \
     docker compose -f "$SIGNARA_BACKUP_COMPOSE" up -d
+  ready=0
+  code=000
+  for _ in $(seq 1 30); do
+    if [ "$(docker inspect --format '{{.State.Running}}' signara-backup-store 2>/dev/null || true)" = "true" ]; then
+      code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${SIGNARA_BACKUP_PORT}/" || true)"
+      if [ -n "$code" ] && [ "$code" != "000" ]; then
+        ready=1
+        break
+      fi
+    fi
+    sleep 1
+  done
+  if [ "$ready" != "1" ]; then
+    echo "error: signara-backup-store did not become reachable on :${SIGNARA_BACKUP_PORT}" >&2
+    docker logs --tail 20 signara-backup-store >&2 || true
+    exit 1
+  fi
+  log "Signara backup mirror is up on :${SIGNARA_BACKUP_PORT} (HTTP ${code})"
 else
   log "Signara backup mirror not enabled (SIGNARA_BACKUP_STORE=${SIGNARA_BACKUP_STORE})"
+  if [ "$(docker inspect --format '{{.State.Running}}' signara-backup-store 2>/dev/null || true)" = "true" ]; then
+    docker stop signara-backup-store >/dev/null 2>&1 || true
+    log "stopped signara-backup-store because SIGNARA_BACKUP_STORE=${SIGNARA_BACKUP_STORE}"
+  fi
 fi
 
 # --- 4. Wait for ingress + IdP -------------------------------------------------
