@@ -226,22 +226,28 @@ host storage outside the container root filesystem:
 BACKUP="/root/onyx-rebuild-state-$(date -u +%Y%m%dT%H%M%SZ)"
 sudo scripts/onyx-rebuild-state.sh save "$BACKUP" onyx
 
-# 2. Save the instance config (disk devices/mounts), then rebuild the rootfs.
+# 2. Save the instance config (disk devices/mounts), stop the container, then
+#    rebuild the rootfs.
 sudo lxc config show onyx > /root/onyx-config.yaml
+sudo lxc stop onyx
 sudo lxc rebuild u2404 onyx
 
-# 3. In the fresh container: restore its static network files (for example
-#    /etc/netplan/99-static.yaml and
-#    /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg), add Docker's apt
-#    repository, install Docker CE and the Compose plugin, and clone this
-#    repository to /opt/onyx. Confirm `docker version` and `git -C /opt/onyx
-#    log -1` work, then restore the saved state from the host.
+# 3. Start the fresh container.
+sudo lxc start onyx
+
+# 4. Prepare the fresh rootfs inside the container: restore its static network
+#    files (for example /etc/netplan/99-static.yaml and
+#    /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg) and apply them with
+#    `netplan apply`, add Docker's apt repository, install Docker CE and the
+#    Compose plugin, and clone this repository to /opt/onyx. Confirm
+#    `docker version` and `git -C /opt/onyx log -1` work. Then restore the
+#    saved state from the host.
 sudo scripts/onyx-rebuild-state.sh restore "$BACKUP" onyx
 
-# 4. Start the restored stack (the helper leaves compose stopped).
+# 5. Start the restored stack (the helper leaves compose stopped).
 sudo lxc exec onyx -- bash -lc 'cd /opt/onyx && ./setup.sh --no-build --skip-auth'
 
-# 5. Verify, then remove the host backup (it contains secrets and data).
+# 6. Verify, then remove the host backup (it contains secrets and data).
 sudo scripts/onyx-rebuild-state.sh verify "$BACKUP" onyx
 sudo rm -rf "$BACKUP"
 ```
