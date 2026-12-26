@@ -160,9 +160,10 @@ fi
 # checkout; its data and credentials must sit on a dedicated persistent mount
 # outside the container root filesystem and the ONYX storage root, so an ONYX
 # rebuild does not delete the mirror and the main ONYX containers cannot read it.
-# auto (default) starts it when SIGNARA_BACKUP_ENV_FILE exists; 1 requires it;
-# 0 disables it. Validate before starting the main stack so a missing config
-# fails fast instead of leaving a half-started host.
+# auto starts it when SIGNARA_BACKUP_ENV_FILE exists and fails when that file
+# is missing (an absent env file must never silently disable the mirror); 1
+# requires it; 0 disables it explicitly. Validate before starting the main stack
+# so a missing config fails fast instead of leaving a half-started host.
 SIGNARA_BACKUP_STORE="${SIGNARA_BACKUP_STORE:-auto}"
 SIGNARA_BACKUP_DATA_DIR="${SIGNARA_BACKUP_DATA_DIR:-/srv/signara-backup-store/data}"
 SIGNARA_BACKUP_ENV_FILE="${SIGNARA_BACKUP_ENV_FILE:-/srv/signara-backup-store/.env}"
@@ -173,7 +174,9 @@ case "$SIGNARA_BACKUP_STORE" in
     if [ -s "$SIGNARA_BACKUP_ENV_FILE" ]; then
       SIGNARA_BACKUP_STORE=1
     else
-      SIGNARA_BACKUP_STORE=0
+      echo "error: SIGNARA_BACKUP_STORE=auto but $SIGNARA_BACKUP_ENV_FILE is missing" >&2
+      echo "       restore the backup store mount/env file, or set SIGNARA_BACKUP_STORE=0 to disable explicitly" >&2
+      exit 1
     fi
     ;;
   0|1) ;;
