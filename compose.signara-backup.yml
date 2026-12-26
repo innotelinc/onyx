@@ -1,0 +1,22 @@
+# Signara backup mirror — a second onyx-objectstore dedicated to Signara's
+# off-host backups. It is deliberately separate from the main onyx-objectstore
+# on :2090 so the mirror is not deleted by the main stack's named volume.
+#
+# setup.sh starts this stack when SIGNARA_BACKUP_STORE=1 (or auto, when the
+# environment file below exists). Both the state and the credentials live under
+# the persistent /mnt/onyx volume, not the container root filesystem, so an ONYX
+# rebuild keeps the mirror intact.
+name: signara-backup-store
+
+services:
+  signara-backup-store:
+    image: ghcr.io/innotelinc/onyx-oss-platform/onyx-objectstore:${SIGNARA_BACKUP_IMAGE_TAG:-latest}
+    container_name: signara-backup-store
+    restart: unless-stopped
+    env_file:
+      - ${SIGNARA_BACKUP_ENV_FILE:-/mnt/onyx/signara-backup-store.env}
+    command: ["--http-listen", "0.0.0.0:9000", "--state-dir", "/var/lib/onyx/objectstore"]
+    ports:
+      - "${SIGNARA_BACKUP_PORT:-2091}:9000"
+    volumes:
+      - ${SIGNARA_BACKUP_DATA_DIR:-/mnt/onyx/signara-backup-store}:/var/lib/onyx/objectstore

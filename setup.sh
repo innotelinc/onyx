@@ -156,12 +156,16 @@ fi
 
 # --- 3. Bring the stack up -----------------------------------------------------
 # Compose profiles for local replacements of shared platform services.
-PROFILES=""
-[ "$AUTHENTIK_MODE" = "local" ] && PROFILES="$PROFILES authentik"
-[ "$NPM_MODE" = "local" ] && PROFILES="$PROFILES npm"
+COMPOSE_PROFILE_ARGS=()
+if [ "$AUTHENTIK_MODE" = "local" ]; then
+  COMPOSE_PROFILE_ARGS+=(--profile authentik)
+fi
+if [ "$NPM_MODE" = "local" ]; then
+  COMPOSE_PROFILE_ARGS+=(--profile npm)
+fi
 
-if [ -n "$PROFILES" ]; then
-  log "starting profiles:$PROFILES"
+if [ "${#COMPOSE_PROFILE_ARGS[@]}" -gt 0 ]; then
+  log "starting profiles: ${COMPOSE_PROFILE_ARGS[*]}"
 fi
 
 if [ "$NPM_MODE" = "cerulean" ]; then
@@ -169,16 +173,64 @@ if [ "$NPM_MODE" = "cerulean" ]; then
   # published 80/443/81 from this host entirely.
   log "NPM_MODE=cerulean — starting the stack without the local NPM ..."
   if [ "$BUILD" = 1 ]; then
-    docker compose --profile${PROFILES:+ $PROFILES} up -d --build
+    docker compose "${COMPOSE_PROFILE_ARGS[@]}" up -d --build
   else
-    docker compose --profile${PROFILES:+ $PROFILES} up -d
+    docker compose "${COMPOSE_PROFILE_ARGS[@]}" up -d
   fi
 elif [ "$BUILD" = 1 ]; then
   log "building + starting the ONYX platform stack (this first build compiles the daemons)..."
-  docker compose --profile${PROFILES:+ $PROFILES} up -d --build
+  docker compose "${COMPOSE_PROFILE_ARGS[@]}" up -d --build
 else
   log "starting the ONYX platform stack (existing images)"
-  docker compose --profile${PROFILES:+ $PROFILES} up -d
+  docker compose "${COMPOSE_PROFILE_ARGS[@]}" up -d
+fi
+
+# --- 3b. Signara backup mirror --------------------------------------------------
+# A second onyx-objectstore on :2091 gives Signara an off-host backup mirror,
+# separate from the main object store on :2090. Its definition lives in this
+# checkout; its data and credentials live on the persistent data volume
+# (/mnt/onyx), not the container root filesystem, so an ONYX rebuild does not
+# delete the mirror. auto (default) starts it when SIGNARA_BACKUP_ENV_FILE
+# exists; 1 requires it; 0 disables it.
+SIGNARA_BACKUP_STORE="${SIGNARA_BACKUP_STORE:-auto}"
+SIGNARA_BACKUP_DATA_DIR="${SIGNARA_BACKUP_DATA_DIR:-/mnt/onyx/signara-backup-store}"
+SIGNARA_BACKUP_ENV_FILE="${SIGNARA_BACKUP_ENV_FILE:-/mnt/onyx/signara-backup-store.env}"
+SIGNARA_BACKUP_PORT="${SIGNARA_BACKUP_PORT:-2091}"
+SIGNARA_BACKUP_COMPOSE="$ROOT/compose.signara-backup.yml"
+case "$SIGNARA_BACKUP_STORE" in
+  auto)
+    if [ -s "$SIGNARA_BACKUP_ENV_FILE" ]; then
+      SIGNARA_BACKUP_STORE=1
+    else
+      SIGNARA_BACKUP_STORE=0
+    fi
+    ;;
+  0|1) ;;
+  *)
+    echo "error: SIGNARA_BACKUP_STORE must be auto, 0 or 1 (got: $SIGNARA_BACKUP_STORE)" >&2
+    exit 1
+    ;;
+esac
+if [ "$SIGNARA_BACKUP_STORE" = "1" ]; then
+  [ -s "$SIGNARA_BACKUP_COMPOSE" ] || {
+    echo "error: SIGNARA_BACKUP_STORE is enabled but $SIGNARA_BACKUP_COMPOSE is missing" >&2
+    exit 1
+  }
+  [ -s "$SIGNARA_BACKUP_ENV_FILE" ] || {
+    echo "error: SIGNARA_BACKUP_STORE is enabled but $SIGNARA_BACKUP_ENV_FILE is missing" >&2
+    exit 1
+  }
+  mkdir -p "$SIGNARA_BACKUP_DATA_DIR"
+  if [ "$(id -u)" = "0" ]; then
+    chown -R 100:101 "$SIGNARA_BACKUP_DATA_DIR" 2>/dev/null || true
+  fi
+  log "starting the Signara backup mirror (signara-backup-store on :${SIGNARA_BACKUP_PORT})..."
+  SIGNARA_BACKUP_DATA_DIR="$SIGNARA_BACKUP_DATA_DIR" \
+  SIGNARA_BACKUP_ENV_FILE="$SIGNARA_BACKUP_ENV_FILE" \
+  SIGNARA_BACKUP_PORT="$SIGNARA_BACKUP_PORT" \
+    docker compose -f "$SIGNARA_BACKUP_COMPOSE" up -d
+else
+  log "Signara backup mirror not enabled (SIGNARA_BACKUP_STORE=${SIGNARA_BACKUP_STORE})"
 fi
 
 # --- 4. Wait for ingress + IdP -------------------------------------------------
