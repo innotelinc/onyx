@@ -226,11 +226,16 @@ host storage outside the container root filesystem:
 BACKUP="/root/onyx-rebuild-state-$(date -u +%Y%m%dT%H%M%SZ)"
 sudo scripts/onyx-rebuild-state.sh save "$BACKUP" onyx
 
-# 2. Rebuild the container root filesystem from the saved instance config/image.
+# 2. Save the instance config (disk devices/mounts), then rebuild the rootfs.
+sudo lxc config show onyx > /root/onyx-config.yaml
 sudo lxc rebuild u2404 onyx
 
-# 3. In the fresh container: install Docker and clone this repository to
-#    /opt/onyx, then restore the saved state from the host.
+# 3. In the fresh container: restore its static network files (for example
+#    /etc/netplan/99-static.yaml and
+#    /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg), add Docker's apt
+#    repository, install Docker CE and the Compose plugin, and clone this
+#    repository to /opt/onyx. Confirm `docker version` and `git -C /opt/onyx
+#    log -1` work, then restore the saved state from the host.
 sudo scripts/onyx-rebuild-state.sh restore "$BACKUP" onyx
 
 # 4. Start the restored stack (the helper leaves compose stopped).
@@ -243,14 +248,17 @@ sudo rm -rf "$BACKUP"
 
 `save` stops `compose.signara-backup.yml` (when present) and the main compose
 stack so the Docker named volumes are copied consistently, then leaves them
-stopped. `restore` verifies `SHA256SUMS` before touching the container, requires
-Docker and `/opt/onyx` to exist in the rebuilt container, stops Docker, restores
-`.env`, `/opt/onyx/data` and `/var/lib/docker/volumes`, restarts Docker and
-checks that the restored volume names match the backup. It does not start the
-compose stacks. The backup directory is created mode `0700` with mode `0600`
-files. Keep it on the host until the rebuild and verification complete. This
-helper saves application state only; reapply host/network configuration and
-install Docker in the fresh rootfs before running `restore`.
+stopped. `restore` verifies `SHA256SUMS`, archive readability and backup file
+modes before touching the container, requires Docker and `/opt/onyx` to exist in
+the rebuilt container, and stops Docker; it fails if `dockerd` is still running.
+It stages and validates `.env`, `/opt/onyx/data` and `/var/lib/docker/volumes`
+before replacing the live paths, rolls back on a rename failure, restarts
+Docker, and checks that `.env` matches the backup, `/opt/onyx/data` exists and
+the restored volume names match the backup. It does not start the compose
+stacks. The backup directory is created mode `0700` with mode `0600` files. Keep
+it on the host until the rebuild and verification complete. This helper saves
+application state only; reapply host/network configuration and install Docker in
+the fresh rootfs before running `restore`.
 
 ## Building and running (dev, native)
 

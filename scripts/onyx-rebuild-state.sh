@@ -58,7 +58,7 @@ case "$ACTION" in
   *) usage >&2; exit 2 ;;
 esac
 
-for tool in lxc tar sha256sum; do
+for tool in lxc tar sha256sum stat; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required on the LXC host"
 done
 
@@ -78,9 +78,15 @@ REQUIRED_FILES=(opt_onyx.env opt_onyx_data.tar docker_volumes.tar volumes.txt ma
 
 verify_backup() {
   [ -d "$BACKUP_DIR" ] || die "backup directory not found: $BACKUP_DIR"
-  local f
+  local f mode
+  mode="$(stat -c '%a' "$BACKUP_DIR")"
+  [ "$mode" = "700" ] \
+    || die "backup directory must have mode 0700 (is $mode): $BACKUP_DIR"
   for f in "${REQUIRED_FILES[@]}"; do
     [ -f "$BACKUP_DIR/$f" ] || die "missing backup file: $BACKUP_DIR/$f"
+    mode="$(stat -c '%a' "$BACKUP_DIR/$f")"
+    [ "$mode" = "600" ] \
+      || die "backup file must have mode 0600 (is $mode): $BACKUP_DIR/$f"
   done
   (cd "$BACKUP_DIR" && sha256sum -c SHA256SUMS >/dev/null) \
     || die "checksum verification failed in $BACKUP_DIR"
@@ -88,7 +94,17 @@ verify_backup() {
     || die "cannot read opt_onyx_data.tar in $BACKUP_DIR"
   tar -tf "$BACKUP_DIR/docker_volumes.tar" >/dev/null \
     || die "cannot read docker_volumes.tar in $BACKUP_DIR"
-  log "backup checksums and archives verified: $BACKUP_DIR"
+  log "backup checksums, permissions and archives verified: $BACKUP_DIR"
+}
+
+stop_compose_stacks() {
+  lxc exec "$CONTAINER" -- bash -lc '
+    cd /opt/onyx || exit 1
+    if [ -f compose.signara-backup.yml ]; then
+      docker compose -f compose.signara-backup.yml down >/dev/null 2>&1 || true
+    fi
+    docker compose down >/dev/null 2>&1 || true
+  ' </dev/null
 }
 
 case "$ACTION" in
@@ -118,13 +134,7 @@ case "$ACTION" in
     trap save_cleanup EXIT
 
     log "stopping both ONYX compose stacks in $CONTAINER"
-    lxc exec "$CONTAINER" -- bash -lc '
-      cd /opt/onyx || exit 1
-      if [ -f compose.signara-backup.yml ]; then
-        docker compose -f compose.signara-backup.yml down >/dev/null 2>&1 || true
-      fi
-      docker compose down >/dev/null 2>&1 || true
-    ' </dev/null
+    stop_compose_stacks
     running="$(lxc exec "$CONTAINER" -- docker ps -q </dev/null | tr -d '\r' | grep -c . || true)"
     [ "$running" -eq 0 ] \
       || die "$running container(s) are still running in $CONTAINER; stop them before saving"
@@ -147,8 +157,15 @@ case "$ACTION" in
 
     commit="$(lxc exec "$CONTAINER" -- git -C /opt/onyx rev-parse --short HEAD 2>/dev/null \
       </dev/null | tr -d '\r' || true)"
-    pdfs="$(lxc exec "$CONTAINER" -- bash -lc 'find /var/lib/docker/volumes/onyx-platform_onyx-objectstore-state/_data/objects/signara-documents -name "*.pdf" 2>/dev/null | wc -l' \
-      </dev/null | tr -d '\r' || true)"
+    pdfs="$(lxc exec "$CONTAINER" -- bash -lc '
+      shopt -s nullglob
+      dirs=(/var/lib/docker/volumes/*_onyx-objectstore-state/_data/objects)
+      if [ "${#dirs[@]}" -eq 0 ]; then
+        echo 0
+      else
+        find "${dirs[@]}" -type f -name "*.pdf" 2>/dev/null | wc -l
+      fi
+    ' </dev/null | tr -d '\r ' || true)"
     {
       echo "created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       echo "container=$CONTAINER"
@@ -177,29 +194,108 @@ case "$ACTION" in
       </dev/null >/dev/null 2>&1 \
       || die "prepare the rebuilt container first: install Docker and clone the ONYX repository at /opt/onyx"
 
+    restore_cleanup() {
+      lxc exec "$CONTAINER" -- bash -lc \
+        'rm -rf /opt/onyx/.onyx-restore-data /opt/onyx/.onyx-restore.env /var/lib/docker/.onyx-restore-volumes' \
+        </dev/null >/dev/null 2>&1 || true
+    }
+    trap restore_cleanup EXIT
+
     log "stopping compose stacks and Docker in $CONTAINER"
+    stop_compose_stacks
     lxc exec "$CONTAINER" -- bash -lc '
-      cd /opt/onyx || exit 1
-      if [ -f compose.signara-backup.yml ]; then
-        docker compose -f compose.signara-backup.yml down >/dev/null 2>&1 || true
-      fi
-      docker compose down >/dev/null 2>&1 || true
       systemctl stop docker.socket docker containerd 2>/dev/null || true
       for i in $(seq 1 20); do
         if ! pgrep -x dockerd >/dev/null 2>&1; then break; fi
         sleep 1
       done
-    ' </dev/null
+      if pgrep -x dockerd >/dev/null 2>&1; then
+        echo "dockerd did not stop in this container; refusing to replace /var/lib/docker/volumes" >&2
+        exit 1
+      fi
+    ' </dev/null \
+      || die "Docker did not stop in $CONTAINER; live state was not changed"
 
-    log "restoring /opt/onyx/.env"
-    lxc file push --mode=0600 "$BACKUP_DIR/opt_onyx.env" "$CONTAINER/opt/onyx/.env"
-    log "restoring /opt/onyx/data"
-    lxc exec "$CONTAINER" -- bash -lc 'rm -rf /opt/onyx/data && tar -C /opt/onyx -xf -' \
+    log "staging restored state in $CONTAINER"
+    lxc exec "$CONTAINER" -- bash -lc '
+      set -e
+      rm -rf /opt/onyx/.onyx-restore-data /var/lib/docker/.onyx-restore-volumes
+      rm -f /opt/onyx/.onyx-restore.env
+      mkdir -p /opt/onyx/.onyx-restore-data /var/lib/docker/.onyx-restore-volumes
+    ' </dev/null
+    lxc file push --mode=0600 "$BACKUP_DIR/opt_onyx.env" "$CONTAINER/opt/onyx/.onyx-restore.env"
+    lxc exec "$CONTAINER" -- tar -C /opt/onyx/.onyx-restore-data -xf - \
       < "$BACKUP_DIR/opt_onyx_data.tar"
-    log "restoring Docker named volumes"
-    lxc exec "$CONTAINER" -- bash -lc \
-      'set -e; rm -rf /var/lib/docker/volumes; mkdir -p /var/lib/docker; tar -C /var/lib/docker -xf -' \
+    lxc exec "$CONTAINER" -- tar -C /var/lib/docker/.onyx-restore-volumes -xf - \
       < "$BACKUP_DIR/docker_volumes.tar"
+    lxc exec "$CONTAINER" -- bash -lc '
+      test -s /opt/onyx/.onyx-restore.env &&
+      test -d /opt/onyx/.onyx-restore-data/data &&
+      test -d /var/lib/docker/.onyx-restore-volumes/volumes
+    ' </dev/null >/dev/null 2>&1 \
+      || die "staged restore failed validation in $CONTAINER; live state is unchanged"
+
+    log "replacing /opt/onyx/.env, /opt/onyx/data and Docker named volumes"
+    lxc exec "$CONTAINER" -- bash -lc '
+      set -e
+      data_live=/opt/onyx/data
+      data_old=/opt/onyx/.onyx-old-data
+      data_stage=/opt/onyx/.onyx-restore-data/data
+      env_live=/opt/onyx/.env
+      env_old=/opt/onyx/.onyx-old-env
+      env_stage=/opt/onyx/.onyx-restore.env
+      vol_live=/var/lib/docker/volumes
+      vol_old=/var/lib/docker/.onyx-old-volumes
+      vol_stage=/var/lib/docker/.onyx-restore-volumes/volumes
+      data_installed=0
+      vol_installed=0
+      env_installed=0
+
+      rollback() {
+        set +e
+        if [ -e "$data_old" ]; then
+          rm -rf "$data_live"
+          mv "$data_old" "$data_live"
+        elif [ "$data_installed" = 1 ]; then
+          rm -rf "$data_live"
+        fi
+        if [ -e "$vol_old" ]; then
+          rm -rf "$vol_live"
+          mv "$vol_old" "$vol_live"
+        elif [ "$vol_installed" = 1 ]; then
+          rm -rf "$vol_live"
+        fi
+        if [ -e "$env_old" ]; then
+          rm -f "$env_live"
+          mv "$env_old" "$env_live"
+        elif [ "$env_installed" = 1 ]; then
+          rm -f "$env_live"
+        fi
+      }
+
+      rm -rf "$data_old" "$vol_old"
+      rm -f "$env_old"
+      if [ -e "$data_live" ]; then
+        if ! mv "$data_live" "$data_old"; then rollback; exit 1; fi
+      fi
+      if [ -e "$vol_live" ]; then
+        if ! mv "$vol_live" "$vol_old"; then rollback; exit 1; fi
+      fi
+      if [ -e "$env_live" ]; then
+        if ! mv "$env_live" "$env_old"; then rollback; exit 1; fi
+      fi
+      if ! mv "$data_stage" "$data_live"; then rollback; exit 1; fi
+      data_installed=1
+      if ! mv "$vol_stage" "$vol_live"; then rollback; exit 1; fi
+      vol_installed=1
+      if ! mv "$env_stage" "$env_live"; then rollback; exit 1; fi
+      env_installed=1
+      if ! chmod 0600 "$env_live"; then rollback; exit 1; fi
+      rm -rf "$data_old" "$vol_old" /opt/onyx/.onyx-restore-data /var/lib/docker/.onyx-restore-volumes
+      rm -f "$env_old"
+    ' </dev/null \
+      || die "failed to replace live state in $CONTAINER; previous state was restored where possible"
+
     lxc exec "$CONTAINER" -- bash -lc '
       set -e
       systemctl start containerd docker
@@ -211,6 +307,15 @@ case "$ACTION" in
       exit 1
     ' </dev/null
 
+    log "checking restored state"
+    env_sha="$(sha256sum "$BACKUP_DIR/opt_onyx.env" | awk '{print $1}')"
+    actual_env_sha="$(lxc exec "$CONTAINER" -- sha256sum /opt/onyx/.env </dev/null \
+      | tr -d '\r' | awk '{print $1}')"
+    [ "$actual_env_sha" = "$env_sha" ] \
+      || die "restored /opt/onyx/.env does not match the backup"
+    lxc exec "$CONTAINER" -- test -d /opt/onyx/data </dev/null >/dev/null 2>&1 \
+      || die "restored /opt/onyx/data is missing in $CONTAINER"
+
     expected="$(tr -d '\r' < "$BACKUP_DIR/volumes.txt" | sort)"
     actual="$(lxc exec "$CONTAINER" -- docker volume ls -q </dev/null | tr -d '\r' | sort)"
     if [ "$actual" != "$expected" ]; then
@@ -219,6 +324,7 @@ case "$ACTION" in
       exit 1
     fi
 
+    trap - EXIT
     log "restored .env, /opt/onyx/data and $(wc -l < "$BACKUP_DIR/volumes.txt") Docker volume(s)"
     log "Docker is running and the compose stacks are stopped; start them with setup.sh."
     printf "    lxc exec %s -- bash -lc 'cd /opt/onyx && ./setup.sh --no-build --skip-auth'\n" "$CONTAINER"
