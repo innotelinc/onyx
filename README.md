@@ -209,6 +209,49 @@ Local mode starts Authentik (server + worker + postgres + redis) and NPM (with
 MariaDB + backup-ui) as Compose profiles. Do not enable the local profile when
 another Innotel stack already owns these services.
 
+## Rebuilding the LXC container
+
+`lxc rebuild <image> onyx` wipes the container root filesystem. That removes
+`/opt/onyx/.env`, `/opt/onyx/data` and Docker's named volumes — including
+`onyx-platform_onyx-objectstore-state`, which holds live buckets, and the
+platform SQLite state. The saved LXC config and its disk devices stay in place,
+but they do not restore that state.
+
+`scripts/onyx-rebuild-state.sh` saves and restores those three pieces. Run it on
+the LXC host from a checkout of this repository, with the backup directory on
+host storage outside the container root filesystem:
+
+```bash
+# 1. On the LXC host: stop both ONYX compose stacks and save state.
+BACKUP="/root/onyx-rebuild-state-$(date -u +%Y%m%dT%H%M%SZ)"
+sudo scripts/onyx-rebuild-state.sh save "$BACKUP" onyx
+
+# 2. Rebuild the container root filesystem from the saved instance config/image.
+sudo lxc rebuild u2404 onyx
+
+# 3. In the fresh container: install Docker and clone this repository to
+#    /opt/onyx, then restore the saved state from the host.
+sudo scripts/onyx-rebuild-state.sh restore "$BACKUP" onyx
+
+# 4. Start the restored stack (the helper leaves compose stopped).
+sudo lxc exec onyx -- bash -lc 'cd /opt/onyx && ./setup.sh --no-build --skip-auth'
+
+# 5. Verify, then remove the host backup (it contains secrets and data).
+sudo scripts/onyx-rebuild-state.sh verify "$BACKUP" onyx
+sudo rm -rf "$BACKUP"
+```
+
+`save` stops `compose.signara-backup.yml` (when present) and the main compose
+stack so the Docker named volumes are copied consistently, then leaves them
+stopped. `restore` verifies `SHA256SUMS` before touching the container, requires
+Docker and `/opt/onyx` to exist in the rebuilt container, stops Docker, restores
+`.env`, `/opt/onyx/data` and `/var/lib/docker/volumes`, restarts Docker and
+checks that the restored volume names match the backup. It does not start the
+compose stacks. The backup directory is created mode `0700` with mode `0600`
+files. Keep it on the host until the rebuild and verification complete. This
+helper saves application state only; reapply host/network configuration and
+install Docker in the fresh rootfs before running `restore`.
+
 ## Building and running (dev, native)
 
 ```bash
@@ -332,8 +375,8 @@ proto/         gRPC contracts (source of truth) + generated stubs
 web/           landing page (GitHub Pages) · Unity theme assets
 sdk/           onyx-sdk Go client + onyx CLI, Apache-2.0 (TS client planned)
 installer/     ISO + SBC image design; the script installer lives in scripts/
-scripts/       bootstrap, local dev runner, onyx-install, npm-proxy-hosts.py,
-               provision-authentik.sh
+scripts/       bootstrap, local dev runner, onyx-install, onyx-rebuild-state.sh,
+               npm-proxy-hosts.py, provision-authentik.sh
 .github/       CI + release workflows (GHCR images, release artifacts)
 .tools/        repo-local toolchain (git-ignored)
 docs/          design docs (+ MkDocs Material site, published to Pages) · RFCs
