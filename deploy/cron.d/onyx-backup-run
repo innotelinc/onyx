@@ -1,7 +1,13 @@
 # ONYX backup jobs: `onyx-backupd` stores a job's `schedule` but has no runner of
 # its own, so nothing fires unless something outside asks. This is that
-# something — see deploy/libexec/onyx-backup-run. Install both:
+# something — see deploy/libexec/onyx-backup-run. Install all three:
 #
 #   install -m 0755 deploy/libexec/onyx-backup-run /usr/local/bin/onyx-backup-run.sh
 #   install -m 0644 deploy/cron.d/onyx-backup-run   /etc/cron.d/onyx-backup-run
+#   install -d -m 0755 /etc/onyx
+#   [ -e /etc/onyx/onyx-api-auth.conf ] || install -m 0600 /dev/null /etc/onyx/onyx-api-auth.conf
+#
+# Write `user = "onyx-api:PASSWORD"` in /etc/onyx/onyx-api-auth.conf; that is
+# the NPM Basic Auth login for https://api.onyx.innotel.us. Escape `\` and
+# `"` in the password as `\\` and `\"` for curl.
 0 2 * * * root /usr/local/bin/onyx-backup-run.sh >> /var/log/onyx-backup-run.log 2>&1

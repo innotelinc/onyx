@@ -78,6 +78,28 @@ sockets in `/run/onyx` are group-owned (`/run/onyx` is `2770 root:onyx` and
 every unit uses `UMask=0002`), so per-service users can reach each other over
 gRPC without ever being root.
 
+## Backup runner login
+
+`deploy/libexec/onyx-backup-run` calls the ONYX API, which sits behind the NPM
+Basic Auth access list. Install a root-only curl config file and keep its
+contents out of git:
+
+```sh
+install -d -m 0755 /etc/onyx
+[ -e /etc/onyx/onyx-api-auth.conf ] || install -m 0600 /dev/null /etc/onyx/onyx-api-auth.conf
+```
+
+Write one line in `/etc/onyx/onyx-api-auth.conf`:
+
+```
+user = "onyx-api:PASSWORD"
+```
+
+If the password contains `\` or `"`, escape it as `\\` or `\"` for curl. The
+runner passes the file to curl with `-K`, so the password never appears in
+process arguments. Set `ONYX_API_AUTH_FILE` to use another path. See
+`deploy/cron.d/onyx-backup-run` for the cron install lines.
+
 ## Who can write into a pool
 
 `/mnt/onyx` is `2770 root:onyx` (`deploy/tmpfiles.d/onyx.conf`), and the root of

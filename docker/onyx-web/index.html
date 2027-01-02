@@ -432,6 +432,33 @@
     .palette li .hint { color: var(--ink-faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; }
     .palette .foot { padding: 8px 14px; border-top: 1px solid var(--line); color: var(--ink-faint); font-size: 10.8px; display: flex; gap: 14px; flex-wrap: wrap; }
 
+    /* ── API login ────────────────────────────────────────────────────────── */
+    .auth {
+      position: fixed; inset: 0; z-index: 85; display: none;
+      align-items: center; justify-content: center; padding: 16px;
+      background: color-mix(in srgb, var(--canvas) 72%, transparent);
+      -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+    }
+    .auth[data-open="true"] { display: flex; }
+    .auth .sheet {
+      width: min(380px, 100%); padding: 20px;
+      border-radius: var(--radius-lg);
+      background: var(--glass-tint-strong);
+      border: 1px solid var(--line-strong);
+      box-shadow: var(--glass-shadow-pop);
+      -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+      backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+    }
+    .auth h2 { margin: 0 0 6px; font-size: 16px; }
+    .auth p { margin: 0 0 14px; color: var(--ink-faint); font-size: 12.5px; line-height: 1.45; }
+    .auth label { display: block; margin-bottom: 10px; color: var(--ink-soft); font-size: 11.5px; }
+    .auth input {
+      width: 100%; margin-top: 4px; padding: 9px 10px; border-radius: var(--radius-sm);
+      border: 1px solid var(--line-strong); background: var(--canvas); color: var(--ink); font: inherit;
+    }
+    .auth .error { min-height: 17px; margin: 2px 0 10px; color: var(--bad); font-size: 12px; }
+    .auth .actions { display: flex; justify-content: flex-end; gap: 8px; }
+
     /* ── toast ────────────────────────────────────────────────────────────── */
     .toast {
       position: fixed; right: 20px; bottom: 20px; z-index: 90;
@@ -561,6 +588,17 @@
   </div>
 </div>
 
+<div class="auth" id="api-login" data-open="false" role="dialog" aria-modal="true" aria-labelledby="api-login-title">
+  <form class="sheet" id="api-login-form" autocomplete="off">
+    <h2 id="api-login-title">API login</h2>
+    <p>ONYX API requests need the HTTP Basic Auth login for <code>api.onyx.innotel.us</code>. Use the <code>onyx-api</code> user.</p>
+    <label>User name<input id="api-login-user" name="username" type="text" value="onyx-api" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+    <label>Password<input id="api-login-password" name="password" type="password" autocomplete="current-password"></label>
+    <div class="error" id="api-login-error" role="alert"></div>
+    <div class="actions"><button class="btn primary" type="submit" id="api-login-submit">Sign in</button></div>
+  </form>
+</div>
+
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -617,6 +655,164 @@
       if (host === 'onyx.innotel.us') return 'https://api.onyx.innotel.us/api/v1';
       return '/api/v1';
     })();
+
+    /* The API sits behind the NPM Basic Auth access list. Keep the login in
+     * sessionStorage for this tab only so the public console page never ships
+     * a shared password. When a request is refused, the console asks for the
+     * login and retries the request after the login is accepted. */
+    var AUTH_KEY = 'onyx.apiAuth';
+    var apiLoginPromise = null;
+    var apiLoginResolve = null;
+
+    function apiAuthStored() {
+      try { return (window.sessionStorage && window.sessionStorage.getItem(AUTH_KEY)) || ''; } catch (e) { return ''; }
+    }
+
+    function apiAuthSave(value) {
+      try {
+        if (value) window.sessionStorage.setItem(AUTH_KEY, value);
+        else window.sessionStorage.removeItem(AUTH_KEY);
+      } catch (e) {}
+    }
+
+    function apiLogin(message) {
+      var box = document.getElementById('api-login');
+      var error = document.getElementById('api-login-error');
+      if (!apiLoginPromise) {
+        if (error) error.textContent = message || '';
+        if (!box) return Promise.reject(new Error('API login dialog is missing'));
+        box.dataset.open = 'true';
+        var pass = document.getElementById('api-login-password');
+        if (pass) pass.value = '';
+        if (pass && pass.focus) pass.focus();
+        apiLoginPromise = new Promise(function (resolve) { apiLoginResolve = resolve; });
+      } else if (message && error) {
+        error.textContent = message;
+      }
+      return apiLoginPromise;
+    }
+
+    function apiAuthReady() {
+      var saved = apiAuthStored();
+      if (saved) return Promise.resolve(saved);
+      return apiLogin('');
+    }
+
+    function submitApiLogin(event) {
+      if (event) event.preventDefault();
+      var box = document.getElementById('api-login');
+      var error = document.getElementById('api-login-error');
+      var user = ((document.getElementById('api-login-user') || {}).value || '').trim();
+      var pass = (document.getElementById('api-login-password') || {}).value || '';
+      var button = document.getElementById('api-login-submit');
+      if (!user || !pass) {
+        if (error) error.textContent = 'Enter the API user name and password.';
+        return;
+      }
+      var header;
+      try { header = 'Basic ' + btoa(user + ':' + pass); }
+      catch (e) { if (error) error.textContent = 'Use plain ASCII characters in the API login.'; return; }
+      if (error) error.textContent = '';
+      if (button) button.disabled = true;
+      fetch(API + '/system/status', { headers: { accept: 'application/json', authorization: header }, credentials: 'same-origin' })
+        .then(function (r) {
+          if (r.status === 401) return Promise.reject(new Error('unauthorized'));
+          if (!r.ok) return Promise.reject(new Error('HTTP ' + r.status));
+          return r.json();
+        })
+        .then(function () {
+          apiAuthSave(header);
+          if (box) box.dataset.open = 'false';
+          var input = document.getElementById('api-login-password');
+          if (input) input.value = '';
+          if (button) button.disabled = false;
+          var resolve = apiLoginResolve;
+          apiLoginResolve = null;
+          apiLoginPromise = null;
+          if (resolve) resolve(header);
+        })
+        .catch(function () {
+          if (button) button.disabled = false;
+          if (error) error.textContent = 'Login failed. Check the user name and password, then try again.';
+          var input = document.getElementById('api-login-password');
+          if (input && input.focus) { input.focus(); if (input.select) input.select(); }
+        });
+    }
+
+    function apiFetch(path, options) {
+      var base = options || {};
+      function request(auth) {
+        var opts = Object.assign({}, base);
+        var headers = Object.assign({ accept: 'application/json' }, base.headers || {});
+        headers.Authorization = auth;
+        opts.headers = headers;
+        if (!opts.credentials) opts.credentials = 'same-origin';
+        return fetch(API + path, opts);
+      }
+      return apiAuthReady().then(function (authUsed) {
+        function retry() {
+          var saved = apiAuthStored();
+          if (saved && saved !== authUsed) return request(saved);
+          var pending = apiLoginPromise;
+          if (!pending) {
+            apiAuthSave('');
+            pending = apiLogin('The API login was not accepted, or the API did not answer. Enter the API login again.');
+          }
+          return pending.then(request);
+        }
+        return request(authUsed).then(function (r) {
+          if (r && r.status === 401) return retry();
+          return r;
+        }, retry);
+      });
+    }
+
+    function apiFileName(path) {
+      var parts = String(path || '').split('/').filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : 'download';
+    }
+
+    /* Files and downloads cannot be plain links: browser navigation never adds
+     * the Authorization header. Fetch the bytes with the API login, then open
+     * or save the blob. Open the tab first so the click is not popup-blocked. */
+    function apiOpen(path) {
+      var win = window.open('about:blank', '_blank');
+      if (!win) {
+        showError(new Error('Allow pop-ups for this site to view files.'));
+        return Promise.resolve();
+      }
+      try { win.opener = null; } catch (e) {}
+      return apiFetch(path, { headers: { accept: '*/*' } }).then(function (r) {
+        if (!r.ok) return Promise.reject(new Error('The file could not be opened (HTTP ' + r.status + ').'));
+        return r.blob();
+      }).then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        win.location = url;
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+      }).catch(function (err) {
+        try { win.close(); } catch (e) {}
+        showError(err);
+      });
+    }
+
+    function apiDownload(path, filename) {
+      return apiFetch(path, { headers: { accept: '*/*' } }).then(function (r) {
+        if (!r.ok) return Promise.reject(new Error('The download failed (HTTP ' + r.status + ').'));
+        return r.blob();
+      }).then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = filename || apiFileName(path);
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(function () {
+          if (link.parentNode) link.parentNode.removeChild(link);
+          URL.revokeObjectURL(url);
+        }, 1000);
+      }).catch(showError);
+    }
 
     function esc(s) {
       return String(s).replace(/[&<>"']/g, function (c) {
@@ -778,7 +974,8 @@
       }).catch(function () { select.innerHTML = '<option value="">Locations unavailable</option>'; if (download) download.style.display = 'block'; });
       if (download) download.addEventListener('click', function () {
         if (!source || source.indexOf('/mnt/onyx/') !== 0) { showError({ error: { message: 'Choose a file or folder from Files first.' } }); return; }
-        window.open(API + '/files/archive?path=' + encodeURIComponent(source.slice('/mnt/onyx/'.length)), '_blank', 'noopener');
+        var selected = source.slice('/mnt/onyx/'.length);
+        apiDownload('/files/archive?path=' + encodeURIComponent(selected), apiFileName(selected) + '.zip');
       });
     }
 
@@ -806,10 +1003,10 @@
           return '<div class="event"' + action + ' style="align-items:center;border-bottom:1px solid var(--onyx-border);padding:8px;cursor:pointer"><span class="tag">' + (entry.type === 'directory' ? 'DIR' : 'FILE') + '</span><div style="flex:1"><b>' + esc(entry.name) + '</b><div class="sub">' + (entry.type === 'file' ? formatBytes(entry.size) + ' · ' + entry.modified_at : '<span data-file-size="' + esc(entry.path) + '">Calculating folder size…</span> · ' + entry.path) + '</div></div>' + (entry.type === 'directory' ? '<button class="btn" data-folder-download="' + esc(entry.path) + '">Download ZIP</button>' : '<button class="btn" data-file-download="' + esc(entry.path) + '">Download</button>') + '<button class="btn" data-file-backup="' + esc(entry.path) + '">Backup</button><button class="btn" data-file-rename="' + esc(entry.path) + '">Rename</button><button class="btn" data-file-delete="' + esc(entry.path) + '">Trash</button></div>';
         }).join('') + '</div>' : '<div class="empty"><b>Nothing to browse here yet</b>No files are visible under /mnt/onyx. Create a pool on the Storage page, or attach a device — and if a pool is already mounted, the notice above says why it is not listed here.</div>';
         Array.prototype.forEach.call(list.querySelectorAll('[data-file-dir]'), function (row) { row.addEventListener('click', function (event) { if (event.target.closest('button')) return; loadFiles(row.dataset.fileDir); }); });
-        Array.prototype.forEach.call(list.querySelectorAll('[data-file-content]'), function (row) { row.addEventListener('click', function () { window.open(API + '/files/content?path=' + encodeURIComponent(row.dataset.fileContent), '_blank', 'noopener'); }); });
+        Array.prototype.forEach.call(list.querySelectorAll('[data-file-content]'), function (row) { row.addEventListener('click', function () { apiOpen('/files/content?path=' + encodeURIComponent(row.dataset.fileContent)); }); });
         Array.prototype.forEach.call(list.querySelectorAll('[data-file-backup]'), function (button) { button.addEventListener('click', function (event) { event.stopPropagation(); createBackup(button.dataset.fileBackup); }); });
-        Array.prototype.forEach.call(list.querySelectorAll('[data-file-download]'), function (button) { button.addEventListener('click', function (event) { event.stopPropagation(); window.open(API + '/files/content?download=1&path=' + encodeURIComponent(button.dataset.fileDownload), '_blank', 'noopener'); }); });
-        Array.prototype.forEach.call(list.querySelectorAll('[data-folder-download]'), function (button) { button.addEventListener('click', function (event) { event.stopPropagation(); window.open(API + '/files/archive?path=' + encodeURIComponent(button.dataset.folderDownload), '_blank', 'noopener'); }); });
+        Array.prototype.forEach.call(list.querySelectorAll('[data-file-download]'), function (button) { button.addEventListener('click', function (event) { event.stopPropagation(); apiDownload('/files/content?download=1&path=' + encodeURIComponent(button.dataset.fileDownload), apiFileName(button.dataset.fileDownload)); }); });
+        Array.prototype.forEach.call(list.querySelectorAll('[data-folder-download]'), function (button) { button.addEventListener('click', function (event) { event.stopPropagation(); apiDownload('/files/archive?path=' + encodeURIComponent(button.dataset.folderDownload), apiFileName(button.dataset.folderDownload) + '.zip'); }); });
         Array.prototype.forEach.call(list.querySelectorAll('[data-file-size]'), function (label) { apiJSON('/files/size?path=' + encodeURIComponent(label.dataset.fileSize)).then(function (data) { label.textContent = formatBytes(data.size_bytes) + ' · ' + data.items + ' file(s)'; }).catch(function () { label.textContent = 'Size unavailable'; }); });
         Array.prototype.forEach.call(list.querySelectorAll('[data-file-rename]'), function (button) { button.addEventListener('click', function (event) { event.stopPropagation(); var next = prompt('New relative path', button.dataset.fileRename); if (!next) return; apiJSON('/files/rename', { method: 'POST', body: JSON.stringify({ path: button.dataset.fileRename, new_path: next }) }).then(function () { loadFiles(path); }).catch(showError); }); });
         Array.prototype.forEach.call(list.querySelectorAll('[data-file-delete]'), function (button) { button.addEventListener('click', function (event) { event.stopPropagation(); if (!confirm('Move this entry to trash?')) return; apiJSON('/files/delete', { method: 'POST', body: JSON.stringify({ path: button.dataset.fileDelete }) }).then(function () { loadFiles(path); }).catch(showError); }); });
@@ -1054,7 +1251,9 @@
     }
 
     function apiJSON(path, options) {
-      return fetch(API + path, Object.assign({ headers: { accept: 'application/json', 'content-type': 'application/json' }, credentials: 'same-origin' }, options || {}))
+      var opts = Object.assign({}, options || {});
+      opts.headers = Object.assign({ accept: 'application/json', 'content-type': 'application/json' }, opts.headers || {});
+      return apiFetch(path, opts)
         .then(function (r) { return r.ok ? r.json() : r.json().then(function (e) { return Promise.reject(e); }); });
     }
 
@@ -2183,10 +2382,10 @@
             '</div>';
         }).join('') + '</div>' : '<div class="empty"><b>Nothing matched</b>Try a shorter name, or drop a size or age filter.</div>';
         Array.prototype.forEach.call(results.querySelectorAll('[data-view]'), function (button) {
-          button.addEventListener('click', function () { window.open(API + '/files/content?path=' + encodeURIComponent(button.dataset.view), '_blank', 'noopener'); });
+          button.addEventListener('click', function () { apiOpen('/files/content?path=' + encodeURIComponent(button.dataset.view)); });
         });
         Array.prototype.forEach.call(results.querySelectorAll('[data-save]'), function (button) {
-          button.addEventListener('click', function () { window.open(API + '/files/content?download=1&path=' + encodeURIComponent(button.dataset.save), '_blank', 'noopener'); });
+          button.addEventListener('click', function () { apiDownload('/files/content?download=1&path=' + encodeURIComponent(button.dataset.save), apiFileName(button.dataset.save)); });
         });
       }).catch(function (error) {
         if (note) note.textContent = '';
@@ -2198,13 +2397,15 @@
      * or name is worst — rather than a raw page of events. */
     function viewAudit() {
       return '<div class="page-head"><div><p>What was granted, revoked and refused in the access trail, and who was refused the most.</p></div>' +
-        '<a class="btn" href="' + API + '/audit?format=csv" target="_blank" rel="noopener">Download CSV</a></div>' +
+        '<button class="btn" id="audit-csv">Download CSV</button></div>' +
         '<div class="grid" id="audit-summary"></div>' +
         '<div class="card" style="margin-top:16px" id="audit-shares"><div class="empty"><b>Loading audit report…</b>Reading the access trail from onyx-core.</div></div>' +
         '<div class="card" style="margin-top:16px" id="audit-users"></div>';
     }
 
     function loadAudit() {
+      var csv = document.getElementById('audit-csv');
+      if (csv) csv.addEventListener('click', function () { apiDownload('/audit?format=csv', 'onyx-audit.csv'); });
       apiJSON('/audit').then(function (data) {
         var totals = data.totals || {};
         var summary = document.getElementById('audit-summary');
@@ -2433,7 +2634,7 @@
         document.getElementById('folder-create').addEventListener('click', function () { var name = prompt('New folder name'); if (!name) return; var parent = window.__onyxFilePath || ''; var next = parent ? parent + '/' + name : name; apiJSON('/files/mkdir', { method: 'POST', body: JSON.stringify({ path: next }) }).then(function () { loadFiles(parent); }).catch(showError); });
         document.getElementById('backup-drive').addEventListener('click', function () { createBackup(window.__onyxFilePath || ''); });
         document.getElementById('file-upload-button').addEventListener('click', function () { document.getElementById('file-upload-input').click(); });
-        document.getElementById('file-upload-input').addEventListener('change', function (event) { var file = event.target.files[0]; if (!file) return; var form = new FormData(); form.append('file', file); var path = window.__onyxFilePath || ''; fetch(API + '/files/upload' + (path ? '?path=' + encodeURIComponent(path) : ''), { method: 'POST', body: form, credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : r.json().then(function (e) { return Promise.reject(e); }); }).then(function () { loadFiles(path); event.target.value = ''; }).catch(showError); });
+        document.getElementById('file-upload-input').addEventListener('change', function (event) { var file = event.target.files[0]; if (!file) return; var form = new FormData(); form.append('file', file); var path = window.__onyxFilePath || ''; apiFetch('/files/upload' + (path ? '?path=' + encodeURIComponent(path) : ''), { method: 'POST', body: form }).then(function (r) { return r.ok ? r.json() : r.json().then(function (e) { return Promise.reject(e); }); }).then(function () { loadFiles(path); event.target.value = ''; }).catch(showError); });
         loadFiles('');
         loadStorageOverview().catch(function () {});
         loadTrash();
@@ -2669,7 +2870,7 @@
       if (pill) pill.title = 'System status: ' + text;
     }
     function loadStatus() {
-      return fetch(API + '/system/status', { headers: { accept: 'application/json' }, credentials: 'same-origin' })
+      return apiFetch('/system/status', { headers: { accept: 'application/json' } })
         .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
         .then(function (s) {
           var services = Array.isArray(s.services) ? s.services : [];
@@ -2974,6 +3175,8 @@
     });
     window.addEventListener('hashchange', route);
     window.addEventListener('unity:theme', syncThemeButton);
+    var apiLoginForm = document.getElementById('api-login-form');
+    if (apiLoginForm) apiLoginForm.addEventListener('submit', submitApiLogin);
 
     route();
     loadStatus();

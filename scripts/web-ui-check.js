@@ -39,24 +39,41 @@ const hook =
   ' loadUsers: loadUsers, viewUsers: viewUsers, userSambaPanel: userSambaPanel,' +
   ' shareAccessPanel: shareAccessPanel, shareAuditPanel: shareAuditPanel,' +
   ' userCleanupWarnings: userCleanupWarnings,' +
-  ' views: VIEWS };\n';
+  ' apiJSON: apiJSON, apiFetch: apiFetch, submitApiLogin: submitApiLogin,' +
+  ' apiOpen: apiOpen, apiDownload: apiDownload, apiFileName: apiFileName,' +
+  ' viewAudit: viewAudit, views: VIEWS };\n';
 const instrumented = code.replace(/\}\)\(\);\s*$/, hook + '  })();\n');
 
 function element(id) {
   return {
     id: id || '', innerHTML: '', textContent: '', value: '', checked: false,
-    disabled: false, style: {}, dataset: {},
+    disabled: false, style: {}, dataset: {}, parentNode: null, tagName: '', clicked: 0,
     classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
     setAttribute() {}, getAttribute() { return null; }, removeAttribute() {}, toggleAttribute() {},
     closest() { return null; }, scrollIntoView() {},
     addEventListener() {}, querySelectorAll: () => [], querySelector: () => null,
-    appendChild() {}, insertAdjacentHTML() {}, focus() {}, click() {},
+    appendChild(child) { if (child) child.parentNode = this; return child; },
+    removeChild(child) { if (child) child.parentNode = null; return child; },
+    insertAdjacentHTML() {}, focus() {},
+    click() { this.clicked++; if (this.onclick) this.onclick(); },
   };
 }
 
 const elements = {};
 const store = {};
+const sessionStore = { 'onyx.apiAuth': 'Basic dGVzdDp0ZXN0' };
+const sessionStorage = {
+  getItem: (k) => (k in sessionStore ? sessionStore[k] : null),
+  setItem: (k, v) => { sessionStore[k] = String(v); },
+  removeItem: (k) => { delete sessionStore[k]; },
+};
 let payloadFor = () => ({});
+let lastFetch = null;
+let fetchHandler = null;
+const createdElements = [];
+const blobURLs = [];
+let nextWindow = null;
+const openedWindows = [];
 
 const sandbox = {
   console: { log() {}, warn() {}, error() {} },
@@ -68,12 +85,21 @@ const sandbox = {
       setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
       classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
     },
-    addEventListener() {}, createElement: element,
-    body: Object.assign(element(), { classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } } }),
+    addEventListener() {},
+    createElement: (tag) => { const node = element(''); node.tagName = String(tag || '').toUpperCase(); createdElements.push(node); return node; },
+    body: Object.assign(element('body'), { classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } } }),
   },
   window: {
-    location: { hash: '', hostname: 'localhost' }, addEventListener() {}, open() {}, prompt() {},
+    location: { hash: '', hostname: 'localhost' }, addEventListener() {}, prompt() {},
+    open(url, target) {
+      if (nextWindow === false) return null;
+      const win = nextWindow || { location: url || '', opener: 'opener', closed: false, close() { this.closed = true; } };
+      win.openArgs = [url || '', target || ''];
+      openedWindows.push(win);
+      return win;
+    },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
+    sessionStorage,
   },
   location: { hash: '', hostname: 'localhost', reload() {} },
   localStorage: {
@@ -81,7 +107,20 @@ const sandbox = {
     setItem: (k, v) => { store[k] = String(v); },
     removeItem: (k) => { delete store[k]; },
   },
-  fetch: (url) => {
+  sessionStorage,
+  URL: {
+    createObjectURL: (blob) => {
+      const url = 'blob:onyx-test/' + (blobURLs.length + 1);
+      blobURLs.push({ url, blob });
+      return url;
+    },
+    revokeObjectURL: () => {},
+  },
+  btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
+  fetch: (url, options) => {
+    const record = { url: String(url), options: options || {} };
+    lastFetch = record;
+    if (fetchHandler) return fetchHandler(record);
     const target = String(url).replace(/^.*\/api\/v1/, '');
     const body = payloadFor(target);
     if (body === undefined) {
@@ -164,6 +203,14 @@ const cases = [
     check(c.name, c.expect(storageCard.innerHTML, warning.innerHTML),
       'card=' + storageCard.innerHTML + ' warning=' + warning.innerHTML);
   }
+
+  lastFetch = null;
+  payloadFor = () => ({});
+  await ui.apiJSON('/pools');
+  check('API calls carry the stored Basic Auth login',
+    !!lastFetch && !!lastFetch.options.headers && lastFetch.options.headers.Authorization === 'Basic dGVzdDp0ZXN0',
+    JSON.stringify(lastFetch));
+  check('the console has an API login dialog', html.includes('id="api-login-form"') && html.includes('id="api-login-password"'));
 
   const shares = ui.viewShares();
   check('Shares tab configures cloud providers', shares.includes('id="share-remote"'));
@@ -324,10 +371,123 @@ const cases = [
     check(c.name, c.expect(list.innerHTML), 'list=' + list.innerHTML);
   }
 
+  // --- API login, authenticated downloads, and retry after a stale login ----
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0)); };
+  const basic = (user, pass) => 'Basic ' + Buffer.from(user + ':' + pass).toString('base64');
+  const goodAuth = basic('onyx-api', 'correct');
+  const staleAuth = basic('onyx-api', 'stale');
+
+  delete sessionStore['onyx.apiAuth'];
+  el('api-login').dataset.open = 'false';
+  el('api-login-error').textContent = '';
+  let loginVerifications = [];
+  fetchHandler = (req) => {
+    if (req.url.endsWith('/system/status')) {
+      const auth = req.options.headers && req.options.headers.authorization;
+      loginVerifications.push(auth);
+      if (auth === goodAuth) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ status: 'ok' }) });
+      return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    if (req.url.endsWith('/api/v1/pools')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ pools: [] }) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+  };
+  lastFetch = null;
+  const pendingPools = ui.apiJSON('/pools');
+  await flush();
+  check('a missing login opens the dialog before calling the API',
+    el('api-login').dataset.open === 'true' && loginVerifications.length === 0 && lastFetch === null,
+    'open=' + el('api-login').dataset.open + ' verifications=' + JSON.stringify(loginVerifications));
+  el('api-login-user').value = 'onyx-api';
+  el('api-login-password').value = 'wrong';
+  ui.submitApiLogin({ preventDefault() {} });
+  await flush();
+  check('a refused login keeps the dialog open and saves nothing',
+    el('api-login').dataset.open === 'true' && !sessionStore['onyx.apiAuth'] && el('api-login-error').textContent.includes('Login failed'),
+    'open=' + el('api-login').dataset.open + ' error=' + el('api-login-error').textContent);
+  el('api-login-password').value = 'correct';
+  ui.submitApiLogin({ preventDefault() {} });
+  const poolsData = await pendingPools;
+  check('a good login saves the header and releases the waiting request',
+    sessionStore['onyx.apiAuth'] === goodAuth && el('api-login').dataset.open === 'false' && Array.isArray(poolsData.pools),
+    'stored=' + sessionStore['onyx.apiAuth'] + ' open=' + el('api-login').dataset.open);
+  check('the released request carries the new login',
+    !!lastFetch && lastFetch.url.endsWith('/api/v1/pools') && lastFetch.options.headers.Authorization === goodAuth,
+    JSON.stringify(lastFetch && lastFetch.options.headers));
+
+  // Two requests hit a stale saved login at once. Both must wait on one login
+  // dialog and both must retry with the new header.
+  sessionStore['onyx.apiAuth'] = staleAuth;
+  el('api-login').dataset.open = 'false';
+  el('api-login-error').textContent = '';
+  const pathAuths = [];
+  fetchHandler = (req) => {
+    const auth = req.options.headers && (req.options.headers.Authorization || req.options.headers.authorization);
+    if (req.url.endsWith('/system/status')) {
+      if (auth === goodAuth) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+      return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    pathAuths.push([req.url, auth]);
+    if (auth === staleAuth) return Promise.reject(new TypeError('Failed to fetch'));
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+  };
+  const staleOne = ui.apiJSON('/pools');
+  const staleTwo = ui.apiJSON('/files');
+  await flush();
+  check('stale saved logins open one login dialog and clear the bad header',
+    el('api-login').dataset.open === 'true' && !sessionStore['onyx.apiAuth'] && el('api-login-error').textContent.includes('not accepted'),
+    'open=' + el('api-login').dataset.open + ' stored=' + sessionStore['onyx.apiAuth'] + ' error=' + el('api-login-error').textContent);
+  el('api-login-user').value = 'onyx-api';
+  el('api-login-password').value = 'correct';
+  ui.submitApiLogin({ preventDefault() {} });
+  await Promise.all([staleOne, staleTwo]);
+  const goodRetries = pathAuths.filter((pair) => pair[1] === goodAuth).map((pair) => pair[0]);
+  check('concurrent stale requests both retry with the new login',
+    goodRetries.some((u) => u.endsWith('/api/v1/pools')) && goodRetries.some((u) => u.endsWith('/api/v1/files')) && el('api-login').dataset.open === 'false',
+    JSON.stringify(pathAuths));
+
+  // Downloads and file views used to be plain links, which cannot carry the
+  // Authorization header. They must fetch with the login, then use a blob.
+  sessionStore['onyx.apiAuth'] = goodAuth;
+  fetchHandler = () => Promise.resolve({
+    ok: true, status: 200,
+    json: () => Promise.resolve({}),
+    blob: () => Promise.resolve({ size: 5, type: 'text/plain' }),
+  });
+  lastFetch = null;
+  const beforeDownloads = createdElements.length;
+  await ui.apiDownload('/files/content?download=1&path=a%2Fb.txt', ui.apiFileName('a/b.txt'));
+  const anchor = createdElements.slice(beforeDownloads).filter((node) => node.tagName === 'A').pop();
+  const dlBlob = blobURLs[blobURLs.length - 1];
+  check('download fetches with the API login',
+    !!lastFetch && lastFetch.url.endsWith('/api/v1/files/content?download=1&path=a%2Fb.txt') && lastFetch.options.headers.Authorization === goodAuth,
+    JSON.stringify(lastFetch && { url: lastFetch.url, auth: lastFetch.options.headers.Authorization }));
+  check('download saves the blob under the file name',
+    !!anchor && anchor.download === 'b.txt' && !!dlBlob && anchor.href === dlBlob.url && anchor.clicked === 1 && anchor.parentNode === sandbox.document.body,
+    JSON.stringify(anchor && { href: anchor.href, download: anchor.download, clicked: anchor.clicked, parent: !!anchor.parentNode }));
+
+  const viewWin = { location: 'about:blank', opener: 'opener', closed: false, close() { this.closed = true; } };
+  nextWindow = viewWin;
+  lastFetch = null;
+  await ui.apiOpen('/files/content?path=a%2Fb.txt');
+  const viewBlob = blobURLs[blobURLs.length - 1];
+  check('view opens a blob URL with the API login',
+    !!viewBlob && viewWin.location === viewBlob.url && viewWin.opener === null &&
+      openedWindows.includes(viewWin) && !!lastFetch &&
+      lastFetch.url.endsWith('/api/v1/files/content?path=a%2Fb.txt') &&
+      lastFetch.options.headers.Authorization === goodAuth,
+    JSON.stringify({ location: viewWin.location, opener: viewWin.opener, url: lastFetch && lastFetch.url }));
+  nextWindow = null;
+  check('the console has no unauthenticated API links left',
+    (code.match(/window\.open\(API \+|href="' \+ API \+/g) || []).length === 0,
+    JSON.stringify(code.match(/window\.open\(API \+|href="' \+ API \+/g)));
+  check('viewAudit renders a download button, not a direct API link',
+    ui.viewAudit().includes('id="audit-csv"') && !ui.viewAudit().includes('/audit?format=csv'));
+
   if (failures.length) {
     console.error('web-ui-check: ' + failures.length + ' check(s) failed');
     for (const f of failures) console.error('  - ' + f);
     process.exit(1);
   }
   process.stdout.write('web-ui-check: ok (' + (cases.length + bucketCases.length) + ' render cases + ' + checkCount + ' checks)\n');
+  process.exit(0);
 })();

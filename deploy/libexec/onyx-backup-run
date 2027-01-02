@@ -6,18 +6,36 @@
 # something: one pass over the job list, one run request per enabled job. Adding
 # a job in ONYX is therefore enough to have it run — there is no second place to
 # register it.
+#
+# The API is behind the NPM Basic Auth access list. Put the login in a
+# root-only curl config file (mode 0600) and point ONYX_API_AUTH_FILE at it
+# (default: /etc/onyx/onyx-api-auth.conf):
+#
+#   user = "onyx-api:PASSWORD"
+#
+# curl reads it with -K so the password never appears in process arguments.
 set -eu
 
 API="${ONYX_API:-https://api.onyx.innotel.us/api/v1}"
+AUTH_FILE="${ONYX_API_AUTH_FILE:-/etc/onyx/onyx-api-auth.conf}"
 
-ids="$(curl -fsS "$API/backup-jobs" | python3 -c 'import json, sys
+if [ ! -r "$AUTH_FILE" ]; then
+  echo "onyx-backup-run: cannot read API login file $AUTH_FILE" >&2
+  exit 1
+fi
+
+api() {
+  curl -fsS -K "$AUTH_FILE" "$@"
+}
+
+ids="$(api "$API/backup-jobs" | python3 -c 'import json, sys
 for job in json.load(sys.stdin).get("jobs", []):
     if job.get("enabled", True):
         print(job["id"])')"
 
 for id in $ids; do
   printf '%s run %s: ' "$(date -u +%FT%TZ)" "$id"
-  curl -fsS -X POST -H 'content-type: application/json' -d '{}' \
+  api -X POST -H 'content-type: application/json' -d '{}' \
     "$API/backup-jobs/$id/run"
   printf '\n'
 done
