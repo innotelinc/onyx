@@ -450,7 +450,9 @@ ssl_verify_depth 2;
 The CA is mounted into the NPM container from the host PKI dir
 (`docker-compose.yml`); `ssl_verify_client on` makes NPM return **400 with
 `No required SSL certificate was sent`** for devices without an enrolled
-certificate — before any auth flow starts. Nginx passes the verified
+certificate — before any auth flow starts. This gate requires the bundled NPM:
+`setup.sh` rejects `DEVICE_TRUST=local` with `NPM_MODE=external` rather than
+write mTLS directives into a shared NPM that does not mount the ONYX CA. Nginx passes the verified
 subject to upstreams in `X-SSL-Client-Subject-DN`, which Authentik forward
 auth can use for audit trail enrichment.
 

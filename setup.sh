@@ -76,10 +76,18 @@ esac
 # AUTHENTIK_MODE=local implies AUTHENTIK_URL=http://127.0.0.1:9000 and starts
 # the authentik compose profile; remote uses the external AUTHENTIK_URL directly.
 AUTHENTIK_MODE="${AUTHENTIK_MODE:-remote}"
-# A remote edge implies remote device trust unless explicitly local.
-if [ "$NPM_MODE" = "cerulean" ] && [ "$DEVICE_TRUST" = "local" ]; then
-  echo "warning: DEVICE_TRUST=local with NPM_MODE=cerulean issues certs no local edge enforces — using DEVICE_TRUST=cerulean" >&2
-  DEVICE_TRUST="cerulean"
+# Local device trust is enforced only by the bundled NPM (its device CA is
+# mounted there). A Cerulean edge uses remote device trust; an external NPM has
+# no ONYX device CA mount, so fail fast rather than write an mTLS gate that
+# breaks the shared host config.
+if [ "$DEVICE_TRUST" = "local" ] && [ "$NPM_MODE" != "local" ]; then
+  if [ "$NPM_MODE" = "cerulean" ]; then
+    echo "warning: DEVICE_TRUST=local with NPM_MODE=cerulean issues certs no local edge enforces — using DEVICE_TRUST=cerulean" >&2
+    DEVICE_TRUST="cerulean"
+  else
+    echo "error: DEVICE_TRUST=local requires NPM_MODE=local (the device CA is mounted only in the bundled NPM); use DEVICE_TRUST=off or a separate NPM with that CA for NPM_MODE=external" >&2
+    exit 1
+  fi
 fi
 case "$DEVICE_TRUST" in
   off|local|cerulean) ;;
