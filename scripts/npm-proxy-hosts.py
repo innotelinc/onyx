@@ -18,9 +18,10 @@ Integrated into setup.sh. Idempotent end to end:
 
 Configuration comes from the environment (see .env.example):
 
-  NPM_BASE_URL     http://127.0.0.1:81            (NPM API)
-  NPM_EMAIL        admin account
-  NPM_PASSWORD     admin account
+  NPM_BASE_URL     http://127.0.0.1:81            (NPM API; set the shared
+                   edge URL for NPM_MODE=external)
+  NPM_EMAIL        admin / machine account allowed to use the API
+  NPM_PASSWORD     its password
   DOMAIN           onyx.innotel.us
   DNS_NAMESERVER   ns.innotel.us:53               (RFC 2136 target)
   TSIG_KEY_NAME    onyx-key.
@@ -37,6 +38,7 @@ No third-party packages: stdlib urllib only. Exits non-zero on any API error.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -55,11 +57,19 @@ TSIG_ALGO = os.environ.get("TSIG_KEY_ALGORITHM", "hmac-sha256")
 
 # Device trust (docs/design/11 §10): hosts gated by TLS client certs.
 # Space-separated subdomain names (`@` is the apex); empty disables the gate.
-DEVICE_TRUST_SUBDOMAINS = [
-    s.strip()
-    for s in os.environ.get("DEVICE_TRUST_SUBDOMAINS", "admin").replace(",", " ").split()
-    if s.strip()
-]
+# Only local device trust is enforced by this script's NPM host config: with
+# DEVICE_TRUST=off the subdomain list is ignored so a host never gets an mTLS
+# block that references a CA the NPM instance does not mount.
+DEVICE_TRUST_MODE = os.environ.get("DEVICE_TRUST", "off").strip().lower()
+DEVICE_TRUST_SUBDOMAINS = (
+    [
+        s.strip()
+        for s in os.environ.get("DEVICE_TRUST_SUBDOMAINS", "admin").replace(",", " ").split()
+        if s.strip()
+    ]
+    if DEVICE_TRUST_MODE == "local"
+    else []
+)
 # The device CA is generated on the host by scripts/provision-device-trust.sh
 # and bind-mounted into the NPM container at /etc/letsencrypt/onyx-device-ca
 # (docker-compose.yml), so that path is hardcoded in the generated block.
@@ -285,6 +295,34 @@ def login() -> str:
     return token
 
 
+def certificate_has_wildcard(cert: dict) -> bool:
+    """Does this NPM certificate actually cover *.DOMAIN in its SAN?
+
+    NPM stores the uploaded certificate's domain_names from what was entered
+    in the UI, so a shared edge certificate can be named
+    `cerulean-<domain>-wildcard` and carry the wildcard SAN in its PEM while
+    NPM lists only the apex in domain_names. Check the certificate bytes too,
+    so a re-run reuses that certificate instead of trying to issue another one.
+    """
+    meta = cert.get("meta")
+    if not isinstance(meta, dict):
+        return False
+    pem = meta.get("certificate")
+    if not isinstance(pem, str):
+        return False
+    match = re.search(
+        r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.S
+    )
+    if not match:
+        return False
+    try:
+        der = base64.b64decode(re.sub(r"\s+", "", match.group(1)), validate=True)
+    except Exception:  # noqa: BLE001 - malformed PEM is not a reusable cert
+        return False
+    # The SAN dNSName is stored as ASCII inside the DER certificate.
+    return f"*.{DOMAIN}".encode() in der
+
+
 def ensure_wildcard_cert(token: str) -> int:
     wildcard = f"*.{DOMAIN}"
     certs = api("GET", "/api/nginx/certificates", token)
@@ -292,7 +330,7 @@ def ensure_wildcard_cert(token: str) -> int:
         die("GET /api/nginx/certificates returned an unexpected shape")
     for c in certs:
         names = c.get("domain_names") or []
-        if wildcard in names:
+        if wildcard in names or certificate_has_wildcard(c):
             print(f"  certificate: reuse existing id={c.get('id')} for {wildcard}")
             return int(c["id"])
 
@@ -381,6 +419,13 @@ def ensure_proxy_hosts(
         existing_advanced = existing.get("advanced_config") if existing else ""
         advanced = with_device_trust(existing_advanced, sub)
         advanced = with_api_cors_preflight(advanced, sub == API_CORS_SUBDOMAIN)
+        # Keep an existing host's WebSocket choice; new hosts get the defaults.
+        ws_default = sub in ("@", "app", "api", "admin")
+        allow_ws = (
+            bool(existing["allow_websocket_upgrade"])
+            if existing and isinstance(existing.get("allow_websocket_upgrade"), bool)
+            else ws_default
+        )
         desired = {
             "domain_names": [fqdn],
             "forward_scheme": "http",
@@ -390,7 +435,7 @@ def ensure_proxy_hosts(
             "ssl_forced": True,
             "block_exploits": True,
             "caching_enabled": False,
-            "allow_websocket_upgrade": sub in ("@", "app", "api", "admin"),
+            "allow_websocket_upgrade": allow_ws,
             "access_list_id": str(access_list_id) if sub in API_AUTH_SUBDOMAINS else "0",
             "advanced_config": advanced,
             # The WebDAV surface lives under /webdav on one subdomain (default

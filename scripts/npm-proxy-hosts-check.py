@@ -8,6 +8,7 @@ the live API host. Run: python3 scripts/npm-proxy-hosts-check.py
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import io
 import json
@@ -388,6 +389,29 @@ class NpmProxyHostsCheck(unittest.TestCase):
         posts = [call for call in fake.calls if call[0] == "POST"]
         self.assertEqual(len(puts), 4)
         self.assertEqual(posts, [])
+
+    def test_wildcard_cert_reuse_checks_san_when_domain_names_has_only_apex(self):
+        pem = (
+            "-----BEGIN CERTIFICATE-----\n"
+            + base64.b64encode(b"fake-cert-*.onyx.innotel.us-san").decode()
+            + "\n-----END CERTIFICATE-----\n"
+        )
+        cert = {
+            "id": 35,
+            "domain_names": ["onyx.innotel.us"],
+            "meta": {"certificate": pem},
+        }
+
+        def fake_api(method, path, token, body=None):
+            if method == "GET" and path == "/api/nginx/certificates":
+                return [cert]
+            raise AssertionError(f"unexpected NPM call: {method} {path}")
+
+        with mock.patch.object(npm, "api", fake_api):
+            code, out, err, cert_id = run_capture(npm.ensure_wildcard_cert, "tok")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(cert_id, 35)
+        self.assertIn("reuse existing id=35", out)
 
     def test_main_skips_access_list_when_api_hosts_are_not_configured(self):
         os.environ["NPM_SUBDOMAINS"] = "@=onyx-web:80 storage=onyx-objectstore:9000"

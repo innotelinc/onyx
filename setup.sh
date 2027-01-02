@@ -66,6 +66,12 @@ DOMAIN="${DOMAIN:-onyx.innotel.us}"
 #   off (default) | local (ONYX-run CA + local NPM gate) | cerulean (remote)
 DEVICE_TRUST="${DEVICE_TRUST:-off}"
 NPM_MODE="${NPM_MODE:-local}"
+# Edge mode: local (bundled NPM profile), external (shared/external NPM API at
+# NPM_BASE_URL, no bundled NPM), or cerulean (remote Cerulean-managed edge).
+case "$NPM_MODE" in
+  local|external|cerulean) ;;
+  *) echo "error: NPM_MODE must be local, external or cerulean (got: $NPM_MODE)" >&2; exit 1 ;;
+esac
 # Identity mode: remote (default, shared Authentik) or local (bundled replacement).
 # AUTHENTIK_MODE=local implies AUTHENTIK_URL=http://127.0.0.1:9000 and starts
 # the authentik compose profile; remote uses the external AUTHENTIK_URL directly.
@@ -215,10 +221,11 @@ if [ "${#COMPOSE_PROFILE_ARGS[@]}" -gt 0 ]; then
   log "starting profiles: ${COMPOSE_PROFILE_ARGS[*]}"
 fi
 
-if [ "$NPM_MODE" = "cerulean" ]; then
-  # The edge is remote (Cerulean-managed): exclude the local NPM and its
-  # published 80/443/81 from this host entirely.
-  log "NPM_MODE=cerulean — starting the stack without the local NPM ..."
+if [ "$NPM_MODE" != "local" ]; then
+  # External/shared or Cerulean-managed edge: exclude the bundled NPM and its
+  # published 80/443/81 from this host entirely. The external NPM is managed
+  # through its API in step 7; Cerulean owns its own edge.
+  log "NPM_MODE=${NPM_MODE} — starting the stack without the local NPM ..."
   if [ "$BUILD" = 1 ]; then
     docker compose "${COMPOSE_PROFILE_ARGS[@]}" up -d --build
   else
@@ -266,10 +273,20 @@ else
 fi
 
 # --- 4. Wait for ingress + IdP -------------------------------------------------
+NPM_WAIT_URL=""
 if [ "$NPM_MODE" = "local" ]; then
-  log "waiting for Nginx Proxy Manager API (http://127.0.0.1:81) ..."
+  NPM_WAIT_URL="http://127.0.0.1:81"
+elif [ "$NPM_MODE" = "external" ]; then
+  NPM_WAIT_URL="${NPM_BASE_URL:-}"
+  if [ -z "$NPM_WAIT_URL" ]; then
+    echo "error: NPM_MODE=external requires NPM_BASE_URL in .env" >&2
+    exit 1
+  fi
+fi
+if [ -n "$NPM_WAIT_URL" ]; then
+  log "waiting for Nginx Proxy Manager API (${NPM_WAIT_URL}) ..."
   for _ in $(seq 1 60); do
-    curl -sf -o /dev/null http://127.0.0.1:81/ && break
+    curl -sf -o /dev/null "${NPM_WAIT_URL%/}/" && break
     sleep 5
   done
 fi
@@ -336,9 +353,13 @@ esac
 
 # --- 7. Nginx Proxy Manager: wildcard cert + subdomains -------------------------
 if [ "$NPM_MODE" = "cerulean" ]; then
-  log "edge is Cerulean-managed (NPM_MODE=cerulean) — skipping local NPM provisioning"
+  log "edge is Cerulean-managed (NPM_MODE=cerulean) — skipping NPM provisioning"
 else
-  log "provisioning NPM: wildcard *.${DOMAIN} via TSIG (RFC 2136) + API login/CORS + proxy hosts (mTLS gate)..."
+  if [ "$NPM_MODE" = "external" ]; then
+    log "provisioning external NPM at ${NPM_BASE_URL}: Access List + API CORS + proxy hosts..."
+  else
+    log "provisioning NPM: wildcard *.${DOMAIN} via TSIG (RFC 2136) + API login/CORS + proxy hosts (mTLS gate)..."
+  fi
   # shellcheck disable=SC2153
   python3 scripts/npm-proxy-hosts.py
 fi
@@ -372,6 +393,8 @@ cat <<EOF
 EOF
 if [ "$NPM_MODE" = "local" ]; then
   echo "NPM admin UI: http://127.0.0.1:81  (login with NPM_EMAIL / NPM_PASSWORD)"
+elif [ "$NPM_MODE" = "external" ]; then
+  echo "Edge: external NPM at ${NPM_BASE_URL} (NPM_MODE=external) — proxy hosts, Access List and API CORS managed by setup.sh."
 else
   echo "Edge: Cerulean-managed (NPM_MODE=cerulean) — no local NPM; routes + certs live in Cerulean."
 fi

@@ -207,7 +207,11 @@ Vault, referenced as `vault://<mount>/<path>#<key>` and resolved at startup.
 
 ONYX uses shared platform services by default. Authentik and NPM are **not started**
 by the base Compose file — point at the external instances via `AUTHENTIK_URL` and
-`NPM_BASE_URL`. To run local replacements instead:
+`NPM_BASE_URL`. For a shared/external NPM that `setup.sh` should still manage
+(wildcard cert reuse, Access List, API CORS preflight and proxy hosts) without
+starting the bundled NPM profile, set `NPM_MODE=external`. `NPM_MODE=cerulean`
+skips NPM provisioning because the Cerulean-managed edge owns it. To run local
+replacements instead:
 
 ```bash
 AUTHENTIK_MODE=local NPM_MODE=local ./setup.sh
@@ -216,7 +220,8 @@ AUTHENTIK_MODE=local NPM_MODE=local ./setup.sh
 
 Local mode starts Authentik (server + worker + postgres + redis) and NPM (with
 MariaDB + backup-ui) as Compose profiles. Do not enable the local profile when
-another Innotel stack already owns these services.
+another Innotel stack already owns these services; use `NPM_MODE=external` with
+that edge's `NPM_BASE_URL`, `NPM_EMAIL` and `NPM_PASSWORD` instead.
 
 ## Rebuilding the LXC container
 

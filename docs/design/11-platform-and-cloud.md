@@ -114,9 +114,11 @@ setup.sh"): it is the single source of truth for the NPM state.
    needed only when the list or its user must be created; a re-run sends an
    empty password, which tells NPM to keep the stored one.
 4. **Proxy hosts** — for each `NPM_SUBDOMAINS` entry, `GET /api/nginx/proxy-hosts`
-   → if absent, `POST /api/nginx/proxy-hosts` with the forward target from the
-   compose network (container DNS name + port); if present, update it
-   (`PUT`). WebSocket-enabled for `@`/`app`/`api`/`admin`; `api` and `backup`
+   → if absent, `POST /api/nginx/proxy-hosts` with the forward target from
+   `NPM_SUBDOMAINS` (Compose service name + port in local mode, host-reachable
+   address + port in external mode); if present, update it (`PUT`).
+   WebSocket-enabled for `@`/`app`/`api`/`admin` (existing hosts keep their
+   setting); `api` and `backup`
    carry the Access List, the other hosts keep `access_list_id=0`.
 5. **Report** — prints the final URL table plus the API login/CORS summary.
 
@@ -354,8 +356,12 @@ instead of an operator's disk.
        off      → nothing to do (passkeys still on)
        local    → scripts/provision-device-trust.sh (ensure the CA)
        cerulean → POST the mTLS gate request to the Cerulean API
-  7. NPM provisioning — per DEVICE_TRUST/NPM_MODE:
-       local edge  → scripts/npm-proxy-hosts.py (TSIG wildcard + hosts + mTLS gate)
+  7. NPM provisioning — per NPM_MODE:
+       local edge    → scripts/npm-proxy-hosts.py against bundled NPM
+                       (TSIG wildcard + hosts + Access List + API CORS + mTLS)
+       external edge → scripts/npm-proxy-hosts.py against NPM_BASE_URL without
+                       starting bundled NPM (cert reuse + hosts + Access List
+                       + API CORS)
        cerulean edge → skipped; the edge is Cerulean-managed, cert gates are
                        requested in step 6
   8. print URL table (console-at-apex/api/auth/storage/backup/admin)
