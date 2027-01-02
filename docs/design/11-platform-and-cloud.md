@@ -96,10 +96,13 @@ setup.sh"): it is the single source of truth for the NPM state.
    Let's Encrypt certificate for `["*.onyx.innotel.us", "onyx.innotel.us"]`
    with `meta.dns_challenge = true`, provider **`rfc2136`** (RFC 2136 dynamic
    DNS update), carrying the TSIG key:
-   - `DNS_NAMESERVER` (e.g. `ns.innotel.us:53`)
+   - `DNS_NAMESERVER` (host[:port], e.g. `ns1.innotel.us:53` or the
+     authoritative server's LAN IP; setup.sh resolves the host to the IP and
+     passes the port separately, as certbot's rfc2136 plugin requires)
    - `TSIG_KEY_NAME`, `TSIG_KEY_SECRET`, `TSIG_KEY_ALGORITHM` (e.g. `hmac-sha256`)
-   - Idempotent: if a cert for the wildcard already exists (matched by domain),
-     it is reused/renewed rather than duplicated.
+   - Idempotent: an existing wildcard cert (matched by domain or wildcard SAN)
+     is reused only when its `expires_on` is readable and in the future; an
+     expired or unreadable matching cert makes setup fail before NPM writes.
 3. **API login and CORS preflight** — ensure the NPM Access List
    `onyx-api-basic-auth` (`satisfy_any=false` = satisfy all, `pass_auth=false`,
    no IP clients) with user `NPM_API_BASIC_AUTH_USER` (default `onyx-api`),
@@ -122,8 +125,8 @@ setup.sh"): it is the single source of truth for the NPM state.
    carry the Access List, the other hosts keep `access_list_id=0`.
 5. **Report** — prints the final URL table plus the API login/CORS summary.
 
-Auth to the NPM API is HTTP Basic; all requests over `NPM_BASE_URL`
-(default `http://127.0.0.1:81`).
+Auth to the NPM API uses a bearer token from `POST /api/tokens`; all requests
+over `NPM_BASE_URL` (default `http://127.0.0.1:81`).
 
 ### 3.2 Wildcard certificates
 
@@ -134,6 +137,32 @@ Auth to the NPM API is HTTP Basic; all requests over `NPM_BASE_URL`
   same TSIG pattern used by the other innotelinc platform projects.
 - Because the challenge is DNS-based, no inbound port 80/443 is needed to
   issue the certificate — only to serve traffic.
+
+### 3.3 Shared-edge certificate renewal
+
+- The shared NPM edge serves the Onyx wildcard certificate as certificate 35
+  (`cerulean-onyx.innotel.us-wildcard`). NPM cannot renew a custom (`other`)
+  certificate itself, so renewal runs on the edge host:
+  - lego v5 (RFC 2136 `dnsupdate` provider) obtains the `*.onyx.innotel.us` +
+    `onyx.innotel.us` certificate via DNS-01 using the dedicated
+    `onyx-acme.innotel.us.` TSIG key. The Technitium key's dynamic-update
+    policy allows only TXT records under `*.onyx.innotel.us`.
+  - `scripts/onyx-edge-cert-renew.py`, installed as
+    `/opt/onyx-edge-cert/renew.py`, runs lego with `--renew-days 30`, compares
+    the leaf certificate with
+    `/srv/npm-edge/data/custom_ssl/npm-35/fullchain.pem`, and only on change
+    uploads to NPM certificate 35 via
+    `POST /api/nginx/certificates/35/upload` and reloads nginx. The NPM login
+    uses the dedicated `onyx-edge-cert@innotel.us` service account in
+    `/opt/onyx-edge-cert/npm.env` (mode 600).
+  - `scripts/systemd/onyx-edge-cert-renew.service` and `.timer` run the check
+    daily at 03:17 (persistent). Install the units with
+    `systemctl enable --now onyx-edge-cert-renew.timer`.
+  - Host secrets live in `/opt/onyx-edge-cert/tsig.env` and
+    `/opt/onyx-edge-cert/npm.env` (mode 600 in a 700 directory). Onyx's own
+    `.env` carries the same TSIG key so setup.sh can request a replacement
+    wildcard certificate when none exists; keep both TSIG copies in sync when
+    rotating the key.
 
 ## 4. Dockerized deployment
 

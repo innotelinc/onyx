@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily renewal check for the shared Onyx wildcard certificate (certificate 35)
+
+[Timer]
+OnCalendar=*-*-* 03:17:00
+RandomizedDelaySec=20m
+Persistent=true
+Unit=onyx-edge-cert-renew.service
+
+[Install]
+WantedBy=timers.target

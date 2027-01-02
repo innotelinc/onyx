@@ -1,0 +1,11 @@
+[Unit]
+Description=Renew shared Onyx wildcard certificate on the NPM edge (certificate 35)
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/onyx-edge-cert/renew.py
+User=root
+TimeoutStartSec=600
+Nice=10
