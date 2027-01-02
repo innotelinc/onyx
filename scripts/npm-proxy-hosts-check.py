@@ -400,6 +400,7 @@ class NpmProxyHostsCheck(unittest.TestCase):
             "id": 35,
             "domain_names": ["onyx.innotel.us"],
             "meta": {"certificate": pem},
+            "expires_on": "2099-01-01T00:00:00.000Z",
         }
 
         def fake_api(method, path, token, body=None):
@@ -412,6 +413,76 @@ class NpmProxyHostsCheck(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(cert_id, 35)
         self.assertIn("reuse existing id=35", out)
+        self.assertIn("expires 2099-01-01", out)
+
+    def test_expired_wildcard_cert_is_not_reused(self):
+        pem = (
+            "-----BEGIN CERTIFICATE-----\n"
+            + base64.b64encode(b"fake-cert-*.onyx.innotel.us-san").decode()
+            + "\n-----END CERTIFICATE-----\n"
+        )
+        cert = {
+            "id": 35,
+            "domain_names": ["onyx.innotel.us"],
+            "meta": {"certificate": pem},
+            "expires_on": "2020-01-01T00:00:00.000Z",
+        }
+
+        def fake_api(method, path, token, body=None):
+            if method == "GET" and path == "/api/nginx/certificates":
+                return [cert]
+            raise AssertionError(f"unexpected NPM call: {method} {path}")
+
+        with mock.patch.object(npm, "api", fake_api):
+            code, out, err, cert_id = run_capture(npm.ensure_wildcard_cert, "tok")
+        self.assertEqual(code, 1)
+        self.assertIsNone(cert_id)
+        self.assertIn("refusing to reuse the wildcard certificate", err)
+        self.assertIn("expired on 2020-01-01", err)
+        self.assertNotIn("reuse existing", out)
+
+    def test_rfc2136_target_splits_port_and_resolves_hostname(self):
+        self.assertEqual(npm.rfc2136_target("192.168.1.74:5353"), ("192.168.1.74", "5353"))
+        self.assertEqual(npm.rfc2136_target("192.168.1.74"), ("192.168.1.74", "53"))
+        infos = [
+            (npm.socket.AF_INET6, npm.socket.SOCK_STREAM, 6, "", ("2001:db8::7", 53, 0, 0)),
+            (npm.socket.AF_INET, npm.socket.SOCK_STREAM, 6, "", ("192.0.2.44", 53)),
+        ]
+        with mock.patch.object(npm.socket, "getaddrinfo", return_value=infos):
+            self.assertEqual(npm.rfc2136_target("ns.example.test:53"), ("192.0.2.44", "53"))
+
+    def test_wildcard_cert_request_writes_ip_and_port_credentials(self):
+        captured = {}
+
+        def fake_api(method, path, token, body=None):
+            if method == "GET" and path == "/api/nginx/certificates":
+                return []
+            if method == "POST" and path == "/api/nginx/certificates":
+                captured.update(body or {})
+                return {"id": 77}
+            raise AssertionError(f"unexpected NPM call: {method} {path}")
+
+        infos = [(npm.socket.AF_INET, npm.socket.SOCK_STREAM, 6, "", ("192.0.2.44", 5353))]
+        with mock.patch.object(npm, "NAMESERVER", "ns.example.test:5353"), mock.patch.object(
+            npm, "TSIG_NAME", "onyx-key."
+        ), mock.patch.object(npm, "TSIG_SECRET", "dGVzdC1zZWNyZXQ="), mock.patch.object(
+            npm, "TSIG_ALGO", "hmac-sha256"
+        ), mock.patch.object(npm.socket, "getaddrinfo", return_value=infos), mock.patch.object(
+            npm, "api", fake_api
+        ):
+            code, out, err, cert_id = run_capture(npm.ensure_wildcard_cert, "tok")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(cert_id, 77)
+        self.assertEqual(captured["domain_names"], ["*.onyx.innotel.us", "onyx.innotel.us"])
+        meta = captured["meta"]
+        self.assertTrue(meta["dns_challenge"])
+        self.assertEqual(meta["dns_provider"], "rfc2136")
+        creds = meta["dns_provider_credentials"]
+        self.assertIn("dns_rfc2136_server = 192.0.2.44\n", creds)
+        self.assertIn("dns_rfc2136_port = 5353\n", creds)
+        self.assertIn("dns_rfc2136_name = onyx-key.\n", creds)
+        self.assertIn("dns_rfc2136_secret = dGVzdC1zZWNyZXQ=\n", creds)
+        self.assertIn("dns_rfc2136_algorithm = hmac-sha256", creds)
 
     def test_main_skips_access_list_when_api_hosts_are_not_configured(self):
         os.environ["NPM_SUBDOMAINS"] = "@=onyx-web:80 storage=onyx-objectstore:9000"

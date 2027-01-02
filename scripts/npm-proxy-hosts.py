@@ -23,7 +23,9 @@ Configuration comes from the environment (see .env.example):
   NPM_EMAIL        admin / machine account allowed to use the API
   NPM_PASSWORD     its password
   DOMAIN           onyx.innotel.us
-  DNS_NAMESERVER   ns.innotel.us:53               (RFC 2136 target)
+  DNS_NAMESERVER   host[:port] of the RFC 2136 authoritative server (an IP
+                   or a hostname; certbot needs the resolved IP and a
+                   separate port)
   TSIG_KEY_NAME    onyx-key.
   TSIG_KEY_SECRET  base64 TSIG secret
   TSIG_KEY_ALGORITHM  hmac-sha256
@@ -39,12 +41,15 @@ No third-party packages: stdlib urllib only. Exits non-zero on any API error.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 BASE = os.environ.get("NPM_BASE_URL", "http://127.0.0.1:81").rstrip("/")
 EMAIL = os.environ.get("NPM_EMAIL", "")
@@ -323,16 +328,88 @@ def certificate_has_wildcard(cert: dict) -> bool:
     return f"*.{DOMAIN}".encode() in der
 
 
+def certificate_expiry(cert: dict) -> datetime | None:
+    """Parse NPM's expires_on timestamp as an aware UTC datetime."""
+    raw = cert.get("expires_on")
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        expiry = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+    return expiry.astimezone(timezone.utc)
+
+
+def rfc2136_target(value: str) -> tuple[str, str]:
+    """Split DNS_NAMESERVER into the IP and port certbot's rfc2136 plugin needs."""
+    raw = value.strip()
+    if not raw:
+        die("DNS_NAMESERVER is required for RFC 2136 DNS-01 (for example 192.0.2.10:53)")
+    host = raw
+    port = "53"
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            die(f"DNS_NAMESERVER {value!r} has an unmatched '['")
+        host = raw[1:end]
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                die(f"DNS_NAMESERVER {value!r} is not a valid host[:port]")
+            port = rest[1:]
+    elif raw.count(":") == 1:
+        host, port = raw.rsplit(":", 1)
+    if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+        die(f"DNS_NAMESERVER {value!r} is not a valid host[:port] (RFC 2136 target)")
+    try:
+        ip = str(ipaddress.ip_address(host))
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+        except OSError as e:
+            die(f"DNS_NAMESERVER host {host!r} could not be resolved: {e}")
+        addresses = [info[4][0] for info in infos if info and info[4]]
+        if not addresses:
+            die(f"DNS_NAMESERVER host {host!r} did not resolve to an address")
+        ipv4 = [address for address in addresses if ":" not in address]
+        ip = ipv4[0] if ipv4 else addresses[0]
+    return ip, port
+
+
 def ensure_wildcard_cert(token: str) -> int:
     wildcard = f"*.{DOMAIN}"
     certs = api("GET", "/api/nginx/certificates", token)
     if not isinstance(certs, list):
         die("GET /api/nginx/certificates returned an unexpected shape")
+    now = datetime.now(timezone.utc)
+    rejected: list[str] = []
     for c in certs:
         names = c.get("domain_names") or []
-        if wildcard in names or certificate_has_wildcard(c):
-            print(f"  certificate: reuse existing id={c.get('id')} for {wildcard}")
-            return int(c["id"])
+        if not (wildcard in names or certificate_has_wildcard(c)):
+            continue
+        expiry = certificate_expiry(c)
+        if expiry is None:
+            rejected.append(f"id={c.get('id')} has no readable expires_on")
+            continue
+        if expiry <= now:
+            rejected.append(f"id={c.get('id')} expired on {expiry.date().isoformat()}")
+            continue
+        print(
+            f"  certificate: reuse existing id={c.get('id')} for {wildcard} "
+            f"(expires {expiry.date().isoformat()})"
+        )
+        return int(c["id"])
+    if rejected:
+        die(
+            f"refusing to reuse the wildcard certificate for {wildcard}: "
+            + "; ".join(rejected)
+            + " — renew the certificate before running setup.sh"
+        )
 
     if not NAMESERVER or not TSIG_NAME or not TSIG_SECRET:
         die(
@@ -340,10 +417,12 @@ def ensure_wildcard_cert(token: str) -> int:
             "TSIG_KEY_SECRET are not set (RFC 2136 DNS-01 challenge)"
         )
 
+    ns_host, ns_port = rfc2136_target(NAMESERVER)
     creds = "\n".join(
         [
             "# ONYX wildcard cert — RFC 2136 (TSIG) DNS challenge",
-            f"dns_rfc2136_server = {NAMESERVER}",
+            f"dns_rfc2136_server = {ns_host}",
+            f"dns_rfc2136_port = {ns_port}",
             f"dns_rfc2136_name = {TSIG_NAME}",
             f"dns_rfc2136_secret = {TSIG_SECRET}",
             f"dns_rfc2136_algorithm = {TSIG_ALGO}",
