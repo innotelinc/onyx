@@ -61,6 +61,7 @@ jobs:
         run: |
           bash -n setup.sh scripts/provision-authentik.sh scripts/provision-device-trust.sh
           python3 -m py_compile scripts/npm-proxy-hosts.py
+          python3 scripts/npm-proxy-hosts-check.py
           # compose interpolation requires the Authentik secrets (:> vars);
           # validation only needs syntactically valid dummies.
           AUTHENTIK_SECRET_KEY=ci AUTHENTIK_BOOTSTRAP_TOKEN=ci \

@@ -7,12 +7,14 @@ Integrated into setup.sh. Idempotent end to end:
   2. ensure a Let's Encrypt WILDCARD certificate for *.DOMAIN + DOMAIN,
      issued via DNS-01 with the rfc2136 provider (RFC 2136 dynamic update,
      TSIG key) — the same pattern as the other innotelinc platform projects;
-  3. ensure an NPM proxy host for every entry in NPM_SUBDOMAINS — `@` is the
+  3. ensure the `onyx-api-basic-auth` Access List protects the `api` and
+     `backup` hosts, and merge the API CORS preflight rules into the `api` host;
+  4. ensure an NPM proxy host for every entry in NPM_SUBDOMAINS — `@` is the
      apex, where the console is served — each with the wildcard cert, SSL
      forced, websockets where enabled;
-  4. keep the retired `app.<domain>` console host pointing at the apex with a
+  5. keep the retired `app.<domain>` console host pointing at the apex with a
      301 when nothing else claims that name;
-  5. print the final URL table.
+  6. print the final URL table.
 
 Configuration comes from the environment (see .env.example):
 
@@ -26,6 +28,9 @@ Configuration comes from the environment (see .env.example):
   TSIG_KEY_ALGORITHM  hmac-sha256
   NPM_SUBDOMAINS   "@=onyx-web:80 api=onyx-api:8080 ..." (space separated;
                    `@` is the apex, where the console is served)
+  NPM_API_BASIC_AUTH_USER      onyx-api (NPM login for api/backup hosts)
+  NPM_API_BASIC_AUTH_PASSWORD  used only when that login must be created;
+                               later runs keep the password stored in NPM
 
 No third-party packages: stdlib urllib only. Exits non-zero on any API error.
 """
@@ -34,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -59,6 +65,17 @@ DEVICE_TRUST_SUBDOMAINS = [
 # (docker-compose.yml), so that path is hardcoded in the generated block.
 
 
+def strip_managed_block(text: str, begin: str, end: str) -> str:
+    """Remove one managed block and its trailing newline, if present."""
+    if begin not in text:
+        return text
+    pre, rest = text.split(begin, 1)
+    _, post = rest.split(end, 1)
+    if post.startswith("\n"):
+        post = post[1:]
+    return (pre + post).lstrip("\n")
+
+
 def with_device_trust(existing: str, subdomain: str) -> str:
     """Merge the mTLS directives into a proxy host's advanced config.
 
@@ -67,12 +84,7 @@ def with_device_trust(existing: str, subdomain: str) -> str:
     block is stripped so re-runs converge in both directions.
     """
     begin, end = "# managed by npm-proxy-hosts.py (device trust", "# end device trust"
-    text = existing or ""
-    # strip any previous managed block first
-    if begin in text:
-        pre, rest = text.split(begin, 1)
-        _, post = rest.split(end, 1)
-        text = (pre + post).lstrip("\n")
+    text = strip_managed_block(existing or "", begin, end)
     if subdomain not in DEVICE_TRUST_SUBDOMAINS:
         return text
     block = (
@@ -83,6 +95,125 @@ def with_device_trust(existing: str, subdomain: str) -> str:
         f"{end}\n"
     )
     return (block + text).strip() + "\n" if text.strip() else block
+
+
+# API login (docs/design/11 §3.1). NPM checks HTTP Basic Auth before proxying
+# api.<domain> and backup.<domain>. The console asks for the same login and
+# onyx-backup-run reads it from /etc/onyx/onyx-api-auth.conf.
+API_ACCESS_LIST_NAME = "onyx-api-basic-auth"
+API_AUTH_SUBDOMAINS = ("api", "backup")
+API_CORS_SUBDOMAIN = "api"
+API_BASIC_AUTH_USER = os.environ.get("NPM_API_BASIC_AUTH_USER", "onyx-api").strip() or "onyx-api"
+API_BASIC_AUTH_PASSWORD = os.environ.get("NPM_API_BASIC_AUTH_PASSWORD", "")
+
+CORS_BEGIN = "# managed by npm-proxy-hosts.py (api CORS preflight"
+CORS_END = "# end api CORS preflight"
+# This block first went onto the live API host by hand; strip the unmanaged
+# copy on the first re-run so the managed replacement does not duplicate it.
+LEGACY_API_CORS_RE = re.compile(
+    r"# ONYX console CORS preflight:[^\r\n]*\r?\n"
+    r"(?:#[^\r\n]*\r?\n)*"
+    r"add_header Access-Control-Allow-Origin [^\r\n]*\r?\n"
+    r"(?:add_header [^\r\n]*\r?\n)*"
+    r"if \(\$request_method = OPTIONS\) \{\r?\n\s*return 204;\r?\n\}\r?\n?"
+)
+
+
+def with_api_cors_preflight(existing: str, enabled: bool) -> str:
+    """Merge the API CORS preflight directives into a host's advanced config.
+
+    Idempotent: replaces the managed block, migrates the hand-written block it
+    supersedes, and preserves operator directives and other managed blocks.
+    Non-API hosts lose a stale managed block. Browsers omit the Basic Auth
+    header on OPTIONS, so preflight must answer before the Access List check;
+    proxied responses keep the API's own Access-Control-* headers.
+    """
+    text = existing or ""
+    had_block = CORS_BEGIN in text
+    if had_block:
+        text = strip_managed_block(text, CORS_BEGIN, CORS_END)
+    stripped = LEGACY_API_CORS_RE.sub("", text)
+    if stripped != text:
+        text = stripped
+        had_block = True
+    if not enabled:
+        if not had_block:
+            return text
+        text = text.strip()
+        return f"{text}\n" if text else ""
+    text = text.strip()
+    block = (
+        f"{CORS_BEGIN}, docs/design/11 §3.1)\n"
+        "# ONYX console CORS preflight: browsers do not send the Basic Auth header on\n"
+        "# OPTIONS, so answer preflight before the Access List login check. Real\n"
+        "# requests still require the onyx-api login; proxied responses keep the API's\n"
+        "# own Access-Control-Allow-Origin and CORS headers.\n"
+        f'add_header Access-Control-Allow-Origin "https://{DOMAIN}" always;\n'
+        'add_header Access-Control-Allow-Credentials "true" always;\n'
+        'add_header Access-Control-Allow-Headers "Accept, Content-Type, Authorization, X-Onyx-Request-ID" always;\n'
+        'add_header Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS" always;\n'
+        "if ($request_method = OPTIONS) {\n"
+        "    return 204;\n"
+        "}\n"
+        f"{CORS_END}\n"
+    )
+    return (block + text + "\n") if text else block
+
+
+def ensure_api_access_list(token: str) -> int:
+    """Ensure the onyx-api Basic Auth Access List and return its id.
+
+    NPM masks stored passwords, so an existing user is updated with an empty
+    password (NPM keeps the stored one). NPM_API_BASIC_AUTH_PASSWORD is needed
+    only when the list or its user must be created. The password is never
+    printed.
+    """
+    lists = api("GET", "/api/nginx/access-lists", token)
+    if not isinstance(lists, list):
+        die("GET /api/nginx/access-lists returned an unexpected shape")
+    existing = next((row for row in lists if row.get("name") == API_ACCESS_LIST_NAME), None)
+    items: list = []
+    if existing:
+        detail = api("GET", f"/api/nginx/access-lists/{int(existing['id'])}?expand=items,clients", token)
+        if isinstance(detail, dict) and isinstance(detail.get("items"), list):
+            items = detail["items"]
+    has_user = any(
+        isinstance(item, dict) and item.get("username") == API_BASIC_AUTH_USER for item in items
+    )
+    if has_user:
+        password = ""  # NPM keeps the stored password for an empty password
+        password_note = "kept"
+    else:
+        password = API_BASIC_AUTH_PASSWORD
+        if not password:
+            die(
+                f"Access List {API_ACCESS_LIST_NAME} needs the {API_BASIC_AUTH_USER} login; "
+                "set NPM_API_BASIC_AUTH_PASSWORD in .env before the first run"
+            )
+        password_note = "set"
+
+    desired = {
+        "name": API_ACCESS_LIST_NAME,
+        "satisfy_any": False,
+        "pass_auth": False,
+        "items": [{"username": API_BASIC_AUTH_USER, "password": password}],
+        "clients": [],
+    }
+    if existing:
+        list_id = int(existing["id"])
+        api("PUT", f"/api/nginx/access-lists/{list_id}", token, desired)
+        print(
+            f"  access list: updated {API_ACCESS_LIST_NAME} "
+            f"(id={list_id}, user={API_BASIC_AUTH_USER}, password {password_note})"
+        )
+        return list_id
+
+    created = api("POST", "/api/nginx/access-lists", token, desired)
+    list_id = created.get("id")
+    if not list_id:
+        die("access list create returned no id")
+    print(f"  access list: created {API_ACCESS_LIST_NAME} (id={list_id}, user={API_BASIC_AUTH_USER})")
+    return int(list_id)
 
 
 # WebDAV ingress (docs/design/05 §5). onyx-davd serves /webdav/<share>, but it
@@ -199,7 +330,17 @@ def ensure_wildcard_cert(token: str) -> int:
     return int(cid)
 
 
-def ensure_proxy_hosts(token: str, cert_id: int) -> list[dict]:
+DEFAULT_SUBDOMAINS = {
+    "@": "onyx-web:80",
+    "api": "onyx-api:8080",
+    "auth": "authentic-server:9000",
+    "storage": "onyx-objectstore:9000",
+    "backup": "onyx-backupd:8084",
+    "admin": "onyx-api:8080",
+}
+
+
+def configured_subdomains() -> dict[str, str]:
     subdomains: dict[str, str] = {}
     for pair in os.environ.get("NPM_SUBDOMAINS", "").split():
         if "=" not in pair:
@@ -207,15 +348,19 @@ def ensure_proxy_hosts(token: str, cert_id: int) -> list[dict]:
         sub, target = pair.split("=", 1)
         subdomains[sub.strip()] = target.strip()
     if not subdomains:
-        subdomains = {
-            "@": "onyx-web:80",
-            "api": "onyx-api:8080",
-            "auth": "authentic-server:9000",
-            "storage": "onyx-objectstore:9000",
-            "backup": "onyx-backupd:8084",
-            "admin": "onyx-api:8080",
-        }
         print("  subdomains: NPM_SUBDOMAINS unset, using platform defaults")
+        return dict(DEFAULT_SUBDOMAINS)
+    return subdomains
+
+
+def ensure_proxy_hosts(
+    token: str,
+    cert_id: int,
+    access_list_id: int,
+    subdomains: dict[str, str] | None = None,
+) -> list[dict]:
+    if subdomains is None:
+        subdomains = configured_subdomains()
 
     hosts = api("GET", "/api/nginx/proxy-hosts", token)
     if not isinstance(hosts, list):
@@ -231,6 +376,11 @@ def ensure_proxy_hosts(token: str, cert_id: int) -> list[dict]:
         host, _, port = target.partition(":")
         existing = by_domain.get(fqdn)
         gated = "mTLS" if sub in DEVICE_TRUST_SUBDOMAINS else "open"
+        if sub in API_AUTH_SUBDOMAINS:
+            gated += ", API login"
+        existing_advanced = existing.get("advanced_config") if existing else ""
+        advanced = with_device_trust(existing_advanced, sub)
+        advanced = with_api_cors_preflight(advanced, sub == API_CORS_SUBDOMAIN)
         desired = {
             "domain_names": [fqdn],
             "forward_scheme": "http",
@@ -241,8 +391,8 @@ def ensure_proxy_hosts(token: str, cert_id: int) -> list[dict]:
             "block_exploits": True,
             "caching_enabled": False,
             "allow_websocket_upgrade": sub in ("@", "app", "api", "admin"),
-            "access_list_id": "0",
-            "advanced_config": with_device_trust(existing.get("advanced_config") if existing else "", sub),
+            "access_list_id": str(access_list_id) if sub in API_AUTH_SUBDOMAINS else "0",
+            "advanced_config": advanced,
             # The WebDAV surface lives under /webdav on one subdomain (default
             # the console host, so the URL the Shares page advertises resolves).
             "locations": [webdav_location()] if sub == WEBDAV_SUBDOMAIN else [],
@@ -313,7 +463,10 @@ def main() -> None:
     print(f"[npm-proxy-hosts] provisioning NPM at {BASE} for *.{DOMAIN}")
     token = login()
     cert_id = ensure_wildcard_cert(token)
-    results = ensure_proxy_hosts(token, cert_id)
+    subdomains = configured_subdomains()
+    login_hosts = [s for s in API_AUTH_SUBDOMAINS if s in subdomains]
+    access_list_id = ensure_api_access_list(token) if login_hosts else 0
+    results = ensure_proxy_hosts(token, cert_id, access_list_id, subdomains)
     redirect = ensure_console_redirect(token, cert_id)
 
     print("\nONYX platform endpoints (provisioned):")
@@ -327,6 +480,15 @@ def main() -> None:
         )
     )
     print(f"Old console host: https://{hostname_for(RETIRED_CONSOLE)} -> https://{DOMAIN} ({redirect})")
+    if login_hosts:
+        print(
+            "API login: Access List {name} guards {hosts}".format(
+                name=API_ACCESS_LIST_NAME,
+                hosts=", ".join(f"https://{hostname_for(s)}" for s in login_hosts),
+            )
+        )
+    if API_CORS_SUBDOMAIN in subdomains:
+        print(f"API CORS preflight: https://{hostname_for(API_CORS_SUBDOMAIN)} allows https://{DOMAIN}")
     if DEVICE_TRUST_SUBDOMAINS:
         print(
             "\nDevice trust: {subs} require a client certificate from the ONYX device CA.\n"

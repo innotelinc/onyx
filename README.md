@@ -71,6 +71,14 @@ Let's Encrypt **wildcard certificate** for `*.onyx.innotel.us` and the apex
 a **TSIG (RFC 2136) DNS-01 challenge** against your DNS server — the same
 pattern used across the innotelinc platform projects.
 
+The `api` and `backup` hosts sit behind the NPM Basic Auth Access List
+`onyx-api-basic-auth` (user `onyx-api`). The console asks for that login, and
+`onyx-backup-run` reads it from `/etc/onyx/onyx-api-auth.conf`. On the first run
+set `NPM_API_BASIC_AUTH_PASSWORD` in `.env`; later runs keep the password
+stored in NPM. The script also merges the API CORS preflight rule for
+`https://$DOMAIN` into the `api` host's advanced config and keeps operator and
+device-trust directives intact.
+
 ## Platform stack
 
 - **Identity:** Cerulean Authentik — OIDC/SSO for every
@@ -155,6 +163,7 @@ On top of that, the **platform layer** is in place:
   (wildcard `*.onyx.innotel.us` cert via TSIG, six proxy hosts).
 - [`scripts/npm-proxy-hosts.py`](scripts/npm-proxy-hosts.py) — NPM API client:
   login, wildcard certificate request (Let's Encrypt DNS-01 over RFC 2136),
+  the `onyx-api-basic-auth` Access List and API CORS preflight config, and
   idempotent proxy-host create/update for every subdomain.
 - `.github/workflows/` — CI (bootstrap → vet → test → build) and release
   (tagged builds publish GHCR images and attach tarball + checksum artifacts).
@@ -182,7 +191,7 @@ serves S3 buckets that are local, cloud-primary or tiered to a remote — see
 ## Quick start (Docker platform)
 
 ```bash
-cp .env.example .env        # edit: DOMAIN, NPM creds, TSIG key, Authentik secrets
+cp .env.example .env        # edit: DOMAIN, NPM creds + API login, TSIG key, Authentik secrets
 ./setup.sh                  # compose up → Authentik bootstrap → NPM provision
 ```
 

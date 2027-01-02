@@ -41,8 +41,9 @@ if [ ! -f .env ]; then
   cat <<'EOF'
 
 Created .env from .env.example.
-  * Edit .env and fill in the secrets (NPM_EMAIL/NPM_PASSWORD, TSIG_KEY_SECRET,
-    AUTHENTIK_* and S3_*), then re-run ./setup.sh.
+  * Edit .env and fill in the secrets (NPM_EMAIL/NPM_PASSWORD,
+    NPM_API_BASIC_AUTH_PASSWORD, TSIG_KEY_SECRET, AUTHENTIK_* and S3_*), then
+    re-run ./setup.sh.
 EOF
   exit 1
 fi
@@ -337,7 +338,7 @@ esac
 if [ "$NPM_MODE" = "cerulean" ]; then
   log "edge is Cerulean-managed (NPM_MODE=cerulean) — skipping local NPM provisioning"
 else
-  log "provisioning NPM: wildcard *.${DOMAIN} via TSIG (RFC 2136) + proxy hosts (mTLS gate)..."
+  log "provisioning NPM: wildcard *.${DOMAIN} via TSIG (RFC 2136) + API login/CORS + proxy hosts (mTLS gate)..."
   # shellcheck disable=SC2153
   python3 scripts/npm-proxy-hosts.py
 fi

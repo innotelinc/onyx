@@ -100,11 +100,25 @@ setup.sh"): it is the single source of truth for the NPM state.
    - `TSIG_KEY_NAME`, `TSIG_KEY_SECRET`, `TSIG_KEY_ALGORITHM` (e.g. `hmac-sha256`)
    - Idempotent: if a cert for the wildcard already exists (matched by domain),
      it is reused/renewed rather than duplicated.
-3. **Proxy hosts** — for each `NPM_SUBDOMAINS` entry, `GET /api/nginx/proxy-hosts`
+3. **API login and CORS preflight** — ensure the NPM Access List
+   `onyx-api-basic-auth` (`satisfy_any=false` = satisfy all, `pass_auth=false`,
+   no IP clients) with user `NPM_API_BASIC_AUTH_USER` (default `onyx-api`),
+   attach it to the `api` and `backup` proxy hosts, and merge a managed CORS
+   preflight block into the `api` host's `advanced_config`: allow
+   `https://$DOMAIN` with credentials, `Accept`, `Content-Type`,
+   `Authorization` and `X-Onyx-Request-ID`, and answer `OPTIONS` with `204`
+   before the Access List login check. Proxied responses keep the API's own
+   CORS headers. The block preserves operator config and the device-trust
+   block, replaces a previous managed block, and removes the hand-written
+   block used before this was automated. `NPM_API_BASIC_AUTH_PASSWORD` is
+   needed only when the list or its user must be created; a re-run sends an
+   empty password, which tells NPM to keep the stored one.
+4. **Proxy hosts** — for each `NPM_SUBDOMAINS` entry, `GET /api/nginx/proxy-hosts`
    → if absent, `POST /api/nginx/proxy-hosts` with the forward target from the
    compose network (container DNS name + port); if present, update it
-   (`PUT`). WebSocket-enabled for `app`/`api`/`admin`.
-4. **Report** — prints the final URL table.
+   (`PUT`). WebSocket-enabled for `@`/`app`/`api`/`admin`; `api` and `backup`
+   carry the Access List, the other hosts keep `access_list_id=0`.
+5. **Report** — prints the final URL table plus the API login/CORS summary.
 
 Auth to the NPM API is HTTP Basic; all requests over `NPM_BASE_URL`
 (default `http://127.0.0.1:81`).
